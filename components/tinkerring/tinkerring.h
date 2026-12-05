@@ -12,6 +12,10 @@
 #include "esphome/components/text/text.h"
 #include "esphome/components/number/number.h"
 #include "esphome/components/switch/switch.h"
+#include "esphome/components/text_sensor/text_sensor.h"
+#include "esphome/core/preferences.h"
+
+#include <ArduinoJson.h>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -24,6 +28,7 @@ static constexpr int MAX_LEDS = 48;  // array capacity; the real count comes fro
 enum class Mode : uint8_t { GRID, SOLAR, BATTERY, PRICE, FORECAST, WEATHER, UV, TIMER, CLOCK };
 enum class InverterSource : uint8_t { NONE, FRONIUS, HOME_ASSISTANT };
 enum class WeatherSource : uint8_t { OFF, OPEN_METEO, HOME_ASSISTANT };
+enum class PriceSource : uint8_t { OFF, TIME_BASED, AMBER };
 enum class Pattern : uint8_t { SOLID, PULSE, SPIN, FLASH };
 
 // Amber price descriptors, cheapest first.
@@ -59,8 +64,22 @@ struct WeatherData {
   uint32_t at{0};
 };
 
+// One time-of-use band: runs from start until the next band starts (wrapping at midnight).
+struct TouBand {
+  uint16_t start_min;  // minutes after local midnight
+  float import_c;      // c/kWh you pay
+  float export_c;      // c/kWh you are paid (negative = exporting costs you)
+};
+static constexpr int MAX_TOU_BANDS = 6;
+struct TouTable {
+  TouBand bands[MAX_TOU_BANDS];
+  uint8_t n{0};
+};
+
 struct Settings {
-  std::string amber_token, inverter_host, postcode, location, weather_key;
+  std::string amber_token, inverter_host, location, weather_key;
+  std::string place_name, place_state, place_country;  // where the owner lives: "Mount Waverley", "VIC", "AU"
+  PriceSource price{PriceSource::OFF};
   InverterSource inverter{InverterSource::NONE};
   WeatherSource weather{WeatherSource::OFF};
 };
@@ -71,12 +90,17 @@ class TinkerRing : public Component {
   void set_http(http_request::HttpRequestComponent *h) { http_ = h; }
   void set_clock(time::RealTimeClock *c) { clock_ = c; }
   void set_mode(select::Select *s) { mode_sel_ = s; }
+  void set_price_source(select::Select *s) { price_sel_ = s; }
+  void set_tou_bands(text::Text *t) { tou_bands_ = t; }
   void set_inverter_source(select::Select *s) { inverter_sel_ = s; }
   void set_weather_source(select::Select *s) { weather_sel_ = s; }
   void set_timezone(select::Select *s) { tz_sel_ = s; }
   void set_amber_token(text::Text *t) { amber_token_ = t; }
   void set_inverter_host(text::Text *t) { inverter_host_ = t; }
-  void set_postcode(text::Text *t) { postcode_ = t; }
+  void set_place_name(text::Text *t) { place_name_ = t; }
+  void set_place_state(text::Text *t) { place_state_ = t; }
+  void set_place_country(text::Text *t) { place_country_ = t; }
+  void set_location_status(text_sensor::TextSensor *t) { location_status_ = t; }
   void set_location(text::Text *t) { location_ = t; }
   void set_weather_api_key(text::Text *t) { weather_key_ = t; }
   void set_full_scale_kw(number::Number *n) { full_scale_ = n; }
@@ -84,6 +108,14 @@ class TinkerRing : public Component {
   void set_timer_minutes(number::Number *n) { timer_min_ = n; }
   void set_led_offset(number::Number *n) { offset_ = n; }
   void set_reverse(switch_::Switch *s) { reverse_ = s; }
+  // Home Assistant sensors to follow for the Solar source "Home Assistant" (entity ids, may be empty)
+  void set_ha_grid_entity(text::Text *t) { ha_ent_[HA_GRID] = t; }
+  void set_ha_solar_entity(text::Text *t) { ha_ent_[HA_SOLAR] = t; }
+  void set_ha_load_entity(text::Text *t) { ha_ent_[HA_LOAD] = t; }
+  void set_ha_battery_entity(text::Text *t) { ha_ent_[HA_BATTERY] = t; }
+  void set_ha_soc_entity(text::Text *t) { ha_ent_[HA_SOC] = t; }
+  void set_grid_export_positive(switch_::Switch *s) { grid_export_positive_ = s; }
+  void set_battery_charge_positive(switch_::Switch *s) { battery_charge_positive_ = s; }
   void set_allow_free_weather(bool b) { allow_free_weather_ = b; }
   void set_max_current_ma(int ma) { max_current_ma_ = ma; }
   void set_num_leds(int n) { n_ = n; }
@@ -107,11 +139,18 @@ class TinkerRing : public Component {
   void push_power(float grid_w, float solar_w, float load_w, float battery_w, float soc);
   void push_weather(float temp_c, float uv);
   void refresh_all() { force_refresh_ = true; }
+  // Home Assistant weather: YAML asks HA for weather.get_forecasts and hands the trimmed reply here.
+  bool ha_weather_wanted();
+  // True when version a is newer than b ("1.10.0" > "1.9.2"). ESPHome's updater only checks that
+  // the versions differ, which would offer an older release as an "update".
+  static bool version_newer(const std::string &a, const std::string &b);
+  void ha_forecast(JsonObjectConst r);
   void apply_timezone();
 
   // Read-only views for template sensors.
   float price_now() { return locked_price_().general; }
-  float feed_in_now() { return locked_price_().feed_in; }
+  // What you are paid to export (Amber's sign flipped: positive = you are paid).
+  float export_now() { return -locked_price_().feed_in; }
   float grid_now() { return locked_power_().grid_w; }
 
  protected:
@@ -124,10 +163,16 @@ class TinkerRing : public Component {
   bool fetch_amber_sites_(const Settings &s);
   bool fetch_amber_prices_(const Settings &s);
   bool resolve_location_(const Settings &s);
+  bool find_place_(const Settings &s, const std::string &key);
+  void set_status_(const std::string &msg);
   bool fetch_weather_(const Settings &s);
   Settings snapshot_settings_();
 
   PriceData locked_price_();
+
+  // time-based prices (main thread)
+  static bool parse_tou_(const std::string &spec, TouTable &weekday, TouTable &weekend);
+  void update_tou_();
   PowerData locked_power_();
 
   // rendering helpers
@@ -149,6 +194,8 @@ class TinkerRing : public Component {
   void draw_notification_(uint32_t now);
   void draw_stale_marker_(uint32_t now);
   void limit_current_();
+  void subscribe_ha_power_();
+  void apply_ha_power_();
 
   static Color descriptor_color_(uint8_t d);
   static Color temp_color_(float c);
@@ -158,11 +205,19 @@ class TinkerRing : public Component {
   // wiring
   http_request::HttpRequestComponent *http_{nullptr};
   time::RealTimeClock *clock_{nullptr};
-  select::Select *mode_sel_{nullptr}, *inverter_sel_{nullptr}, *weather_sel_{nullptr}, *tz_sel_{nullptr};
-  text::Text *amber_token_{nullptr}, *inverter_host_{nullptr}, *postcode_{nullptr}, *location_{nullptr},
-      *weather_key_{nullptr};
+  select::Select *mode_sel_{nullptr}, *price_sel_{nullptr}, *inverter_sel_{nullptr}, *weather_sel_{nullptr}, *tz_sel_{nullptr};
+  text::Text *tou_bands_{nullptr};
+  text::Text *amber_token_{nullptr}, *inverter_host_{nullptr}, *location_{nullptr}, *weather_key_{nullptr};
+  text::Text *place_name_{nullptr}, *place_state_{nullptr}, *place_country_{nullptr};
+  text_sensor::TextSensor *location_status_{nullptr};
   number::Number *full_scale_{nullptr}, *price_scale_{nullptr}, *timer_min_{nullptr}, *offset_{nullptr};
   switch_::Switch *reverse_{nullptr};
+  enum { HA_GRID, HA_SOLAR, HA_LOAD, HA_BATTERY, HA_SOC, HA_N };
+  text::Text *ha_ent_[HA_N]{};
+  switch_::Switch *grid_export_positive_{nullptr}, *battery_charge_positive_{nullptr};
+  float ha_val_[HA_N]{NAN, NAN, NAN, NAN, NAN};  // raw HA state
+  bool ha_kw_[HA_N]{};                            // unit_of_measurement is kW
+  bool ha_seen_{false};
   bool allow_free_weather_{false};
   int max_current_ma_{450};
 
@@ -175,7 +230,19 @@ class TinkerRing : public Component {
   std::string amber_site_id_;
   std::string amber_site_for_token_;
   float lat_{NAN}, lon_{NAN};
-  std::string resolved_for_;
+  // The place found for the owner's suburb/state/country, kept in flash so it is looked up once.
+  struct SavedPlace {
+    uint32_t key;  // hash of "name|state|country" it was found for
+    float lat, lon;
+    char tz[40];      // IANA name, e.g. "Australia/Melbourne"
+    char label[80];   // "Mount Waverley, Victoria, Australia"
+  };
+  SavedPlace place_{};
+  ESPPreferenceObject place_pref_;
+  bool place_dirty_{false};      // save place_ to flash (main thread)
+  uint32_t place_failed_key_{0};  // not found: don't search again until the fields change
+  std::string forecast_tz_;       // time zone Open-Meteo gave for a manual "lat,lon"
+  std::string status_, status_published_;
   volatile bool force_refresh_{false};
 
   // frame buffer (main thread only)
@@ -184,6 +251,11 @@ class TinkerRing : public Component {
 
   // timer
   bool timer_running_{false};
+  PriceSource price_source_{PriceSource::OFF};
+  std::string tou_spec_;
+  TouTable tou_weekday_, tou_weekend_;
+  bool tou_ok_{false};
+  uint32_t tou_last_{0};
   uint32_t timer_end_{0}, timer_total_{0}, timer_paused_left_{0}, timer_done_at_{0};
 
   // notification

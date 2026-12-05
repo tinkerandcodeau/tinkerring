@@ -10,12 +10,17 @@
 #include "esphome/components/network/util.h"
 #ifdef USE_TIME_TIMEZONE
 #include "esphome/components/time/posix_tz.h"
+#include "tz_table.h"
 #endif
 #ifdef USE_WIFI
 #include "esphome/components/wifi/wifi_component.h"
 #endif
 
 #include <ArduinoJson.h>
+
+#ifdef USE_API_HOMEASSISTANT_STATES
+#include "esphome/components/api/api_server.h"
+#endif
 
 namespace esphome::tinkerring {
 
@@ -27,9 +32,11 @@ static const char *const MODE_NAMES[] = {"Grid flow", "Solar",    "Battery",  "A
 static constexpr int MODE_COUNT = sizeof(MODE_NAMES) / sizeof(MODE_NAMES[0]);
 
 static constexpr uint32_t STALE_MS = 15 * 60 * 1000;
+// Weather refreshes every 30-60 min, so it only counts as stale after missing a couple of refreshes.
+static constexpr uint32_t WEATHER_STALE_MS = 3 * 60 * 60 * 1000;
 static constexpr uint32_t FRONIUS_EVERY_MS = 5 * 1000;
 static constexpr uint32_t AMBER_EVERY_MS = 60 * 1000;
-static constexpr uint32_t WEATHER_EVERY_MS = 30 * 60 * 1000;
+static constexpr uint32_t WEATHER_EVERY_MS = 60 * 60 * 1000;  // hourly
 static constexpr uint32_t RETRY_MS = 30 * 1000;
 
 // RAII lock for the shared data.
@@ -66,17 +73,38 @@ static float breathe(uint32_t now, uint32_t period_ms) {
 }
 
 static bool fresh(uint32_t at, uint32_t now) { return at != 0 && (now - at) < STALE_MS; }
+static bool fresh_wx(uint32_t at, uint32_t now) { return at != 0 && (now - at) < WEATHER_STALE_MS; }
 
 // ---------------------------------------------------------------------------
 // setup / loop
 // ---------------------------------------------------------------------------
 
+static std::string trim_lower(const std::string &in) {
+  size_t a = in.find_first_not_of(" \t"), b = in.find_last_not_of(" \t");
+  std::string out = a == std::string::npos ? "" : in.substr(a, b - a + 1);
+  for (auto &c : out)
+    c = tolower((unsigned char) c);
+  return out;
+}
+
+static std::string place_key_str(const Settings &s) {
+  if (trim_lower(s.place_name).empty())
+    return "";
+  return trim_lower(s.place_name) + "|" + trim_lower(s.place_state) + "|" + trim_lower(s.place_country);
+}
+
 void TinkerRing::setup() {
   this->lock_ = xSemaphoreCreateMutex();
+  this->place_pref_ = global_preferences->make_preference<SavedPlace>(fnv1_hash("tinkerring_place"));
+  if (!this->place_pref_.load(&this->place_))
+    this->place_ = SavedPlace{};
+  this->place_.tz[sizeof(this->place_.tz) - 1] = 0;
+  this->place_.label[sizeof(this->place_.label) - 1] = 0;
   for (auto &c : this->frame_)
     c = Color::BLACK;
   // HTTPS + JSON parsing needs a roomy stack. Priority 1 = below the main loop's work.
   xTaskCreate(TinkerRing::task_entry_, "tinkerring", 12288, this, 1, &this->task_);
+  this->subscribe_ha_power_();
 }
 
 void TinkerRing::dump_config() {
@@ -97,13 +125,36 @@ void TinkerRing::loop() {
   Settings s;
   s.amber_token = this->amber_token_->state;
   s.inverter_host = this->inverter_host_->state;
-  s.postcode = this->postcode_->state;
+  s.place_name = this->place_name_->state;
+  s.place_state = this->place_state_->state;
+  s.place_country = this->place_country_->state;
   s.location = this->location_->state;
   s.weather_key = this->weather_key_->state;
   std::string inv = sel_str(this->inverter_sel_);
   s.inverter = inv.rfind("Fronius", 0) == 0     ? InverterSource::FRONIUS
                : inv == "Home Assistant"         ? InverterSource::HOME_ASSISTANT
                                                  : InverterSource::NONE;
+  std::string pr = sel_str(this->price_sel_);
+  s.price = pr == "Amber" ? PriceSource::AMBER : pr == "Time-based" ? PriceSource::TIME_BASED : PriceSource::OFF;
+  if (s.price != this->price_source_) {
+    // Switching source: drop the old source's prices so stale data never shows as current.
+    this->price_source_ = s.price;
+    this->tou_last_ = 0;
+    Lock l(this->lock_);
+    this->price_ = PriceData();
+  }
+  if (s.price == PriceSource::TIME_BASED)
+    this->update_tou_();
+#ifdef USE_API_HOMEASSISTANT_STATES
+  // HA only sends a sensor when it changes, so steady readings would look stale. While HA is
+  // connected and has sent at least one value, the readings are current.
+  if (s.inverter == InverterSource::HOME_ASSISTANT && this->ha_seen_ && api::global_api_server != nullptr &&
+      api::global_api_server->is_connected()) {
+    Lock l(this->lock_);
+    if (this->power_.at != 0)
+      this->power_.at = now;
+  }
+#endif
   std::string wx = sel_str(this->weather_sel_);
   s.weather = wx == "Open-Meteo"       ? WeatherSource::OPEN_METEO
               : wx == "Home Assistant" ? WeatherSource::HOME_ASSISTANT
@@ -113,10 +164,28 @@ void TinkerRing::loop() {
     this->settings_ = std::move(s);
   }
 
+  // Flash writes and entity updates belong on the main thread.
+  std::string status, tz_name;
+  bool save = false;
+  {
+    Lock l(this->lock_);
+    status = this->status_;
+    save = this->place_dirty_;
+    this->place_dirty_ = false;
+    bool manual = !this->settings_.location.empty();
+    tz_name = manual || this->place_.key == 0 ? this->forecast_tz_ : std::string(this->place_.tz);
+  }
+  if (save)
+    this->place_pref_.save(&this->place_);
+  if (this->location_status_ != nullptr && status != this->status_published_) {
+    this->status_published_ = status;
+    this->location_status_->publish_state(status);
+  }
+
   // Re-assert the chosen timezone every minute (Home Assistant may push its own on connect).
   static uint32_t tz_last = 0;
   static std::string tz_applied;
-  std::string tz = sel_str(this->tz_sel_);
+  std::string tz = sel_str(this->tz_sel_) + "|" + tz_name;
   if (tz != tz_applied || now - tz_last > 60000) {
     tz_applied = tz;
     tz_last = now;
@@ -127,8 +196,32 @@ void TinkerRing::loop() {
 void TinkerRing::apply_timezone() {
 #ifdef USE_TIME_TIMEZONE
   std::string tz = sel_str(this->tz_sel_);
-  if (tz.empty() || tz.rfind("Auto", 0) == 0)
-    return;  // leave it to Home Assistant / the compile-time default
+  if (tz.empty() || tz.rfind("Auto", 0) == 0) {
+    // Auto: the time zone of the owner's location (manual lat,lon wins, as it does for weather).
+    std::string name;
+    {
+      Lock l(this->lock_);
+      bool manual = !this->settings_.location.empty();
+      name = manual ? this->forecast_tz_ : (this->place_.key != 0 ? std::string(this->place_.tz) : this->forecast_tz_);
+    }
+    if (name.empty())
+      return;  // no location yet: leave it to Home Assistant / the compile-time default
+    size_t lo = 0, hi = sizeof(TZ_TABLE) / sizeof(TZ_TABLE[0]);
+    while (lo < hi) {
+      size_t mid = (lo + hi) / 2;
+      int c = strcmp(TZ_TABLE[mid].name, name.c_str());
+      if (c == 0) {
+        time::set_global_tz(TZ_TABLE[mid].tz);
+        return;
+      }
+      if (c < 0)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    ESP_LOGW(TAG, "Unknown time zone %s; choose one in Time zone", name.c_str());
+    return;
+  }
   time::ParsedTimezone p{};
   // POSIX offsets are positive *west* of UTC, so Australian zones are negative.
   auto au_dst = [&p](int32_t std_off) {
@@ -228,6 +321,10 @@ void TinkerRing::notify(const std::string &hex_color, const std::string &pattern
 
 void TinkerRing::push_power(float grid_w, float solar_w, float load_w, float battery_w, float soc) {
   Lock l(this->lock_);
+  if (this->settings_.inverter != InverterSource::HOME_ASSISTANT) {
+    ESP_LOGD(TAG, "set_power ignored: Solar data source is not Home Assistant");
+    return;
+  }
   this->power_.grid_w = grid_w;
   this->power_.solar_w = std::max(solar_w, 0.0f);
   this->power_.load_w = std::max(load_w, 0.0f);
@@ -238,10 +335,239 @@ void TinkerRing::push_power(float grid_w, float solar_w, float load_w, float bat
 
 void TinkerRing::push_weather(float temp_c, float uv) {
   Lock l(this->lock_);
+  if (this->settings_.weather != WeatherSource::HOME_ASSISTANT) {
+    ESP_LOGD(TAG, "set_weather ignored: Weather data source is not Home Assistant");
+    return;
+  }
   this->weather_.temp_c = temp_c;
   this->weather_.uv = uv;
   this->weather_.n = 0;  // no hourly forecast from this source
   this->weather_.at = millis();
+}
+
+// ---------------------------------------------------------------------------
+// Home Assistant as a data source
+// ---------------------------------------------------------------------------
+
+// Follow the owner's power sensors. Home Assistant reads this list when it connects, so a
+// changed entity id takes effect after a restart (the settings page says so).
+void TinkerRing::subscribe_ha_power_() {
+#ifdef USE_API_HOMEASSISTANT_STATES
+  if (api::global_api_server == nullptr)
+    return;
+  for (int k = 0; k < HA_N; k++) {
+    if (this->ha_ent_[k] == nullptr || this->ha_ent_[k]->state.empty())
+      continue;
+    std::string eid = this->ha_ent_[k]->state;
+    ESP_LOGI(TAG, "Following Home Assistant %s", eid.c_str());
+    api::global_api_server->subscribe_home_assistant_state(eid, {}, [this, k](StringRef st) {
+      char buf[24];
+      size_t n = std::min(st.size(), sizeof(buf) - 1);
+      memcpy(buf, st.c_str(), n);
+      buf[n] = 0;
+      char *end;
+      float v = strtof(buf, &end);
+      this->ha_val_[k] = end == buf ? NAN : v;  // "unavailable", "unknown" -> NAN
+      this->ha_seen_ = true;
+      this->apply_ha_power_();
+    });
+    if (k != HA_SOC)
+      api::global_api_server->subscribe_home_assistant_state(eid, std::string("unit_of_measurement"),
+                                                             [this, k](StringRef unit) {
+                                                               this->ha_kw_[k] = unit == "kW" || unit == "KW";
+                                                               this->apply_ha_power_();
+                                                             });
+  }
+#endif
+}
+
+void TinkerRing::apply_ha_power_() {
+  auto watts = [this](int k) { return std::isnan(this->ha_val_[k]) ? NAN : this->ha_val_[k] * (this->ha_kw_[k] ? 1000.0f : 1.0f); };
+  float grid = watts(HA_GRID), solar = watts(HA_SOLAR), load = watts(HA_LOAD), batt = watts(HA_BATTERY);
+  // TinkerRing's convention: grid + = import, battery + = discharging.
+  if (this->grid_export_positive_ != nullptr && this->grid_export_positive_->state && !std::isnan(grid))
+    grid = -grid;
+  if (this->battery_charge_positive_ != nullptr && this->battery_charge_positive_->state && !std::isnan(batt))
+    batt = -batt;
+  // Fill in a missing one from the others where the sums allow it.
+  if (std::isnan(load) && !std::isnan(grid) && !std::isnan(solar))
+    load = grid + solar + (std::isnan(batt) ? 0.0f : batt);
+  if (std::isnan(grid) && !std::isnan(load) && !std::isnan(solar))
+    grid = load - solar - (std::isnan(batt) ? 0.0f : batt);
+  Lock l(this->lock_);
+  if (this->settings_.inverter != InverterSource::HOME_ASSISTANT)
+    return;
+  PowerData &p = this->power_;
+  p.grid_w = std::isnan(grid) ? 0.0f : grid;
+  p.solar_w = std::isnan(solar) ? 0.0f : std::max(solar, 0.0f);
+  p.load_w = std::isnan(load) ? 0.0f : std::max(load, 0.0f);
+  p.battery_w = std::isnan(batt) ? 0.0f : batt;
+  float soc = this->ha_val_[HA_SOC];
+  p.soc = (soc >= 0 && soc <= 100) ? soc : NAN;
+  if (!std::isnan(grid) || !std::isnan(solar))
+    p.at = millis();
+}
+
+bool TinkerRing::version_newer(const std::string &a, const std::string &b) {
+  const char *pa = a.c_str(), *pb = b.c_str();
+  if (*pa == 'v')
+    pa++;
+  if (*pb == 'v')
+    pb++;
+  for (int part = 0; part < 4; part++) {
+    char *ea, *eb;
+    long na = strtol(pa, &ea, 10), nb = strtol(pb, &eb, 10);
+    if (na != nb)
+      return na > nb;
+    if (*ea != '.' && *eb != '.')
+      return false;  // equal so far and both ended
+    pa = *ea == '.' ? ea + 1 : ea;
+    pb = *eb == '.' ? eb + 1 : eb;
+  }
+  return false;
+}
+
+bool TinkerRing::ha_weather_wanted() {
+  Lock l(this->lock_);
+  return this->settings_.weather == WeatherSource::HOME_ASSISTANT;
+}
+
+// Reply from weather.get_forecasts, trimmed by the response_template in tinkerring-core.yaml to
+//   {"t":[hourly °C...], "r":[hourly rain %...], "u": current UV or null}
+void TinkerRing::ha_forecast(JsonObjectConst r) {
+  JsonArrayConst t = r["t"];
+  JsonArrayConst rain = r["r"];
+  if (t.isNull() || t.size() == 0) {
+    ESP_LOGW(TAG, "Home Assistant forecast had no hourly temperatures");
+    return;
+  }
+  WeatherData w;
+  for (size_t i = 0; i < t.size() && i < size_t(this->n_); i++) {
+    w.hourly_temp[i] = t[i] | NAN;
+    w.hourly_rain[i] = rain.isNull() ? 0 : uint8_t(std::clamp<int>(rain[i] | 0, 0, 100));
+    w.n = i + 1;
+  }
+  w.temp_c = w.hourly_temp[0];
+  w.uv = r["u"] | NAN;
+  w.at = millis();
+  ESP_LOGI(TAG, "Home Assistant forecast: %u hours, now %.1f°C, UV %.1f", w.n, w.temp_c, w.uv);
+  Lock l(this->lock_);
+  if (this->settings_.weather != WeatherSource::HOME_ASSISTANT)
+    return;
+  this->weather_ = w;
+}
+
+// ---------------------------------------------------------------------------
+// Time-based prices
+// ---------------------------------------------------------------------------
+//
+// Spec (the "Time-based bands" text entity, written by the settings page):
+//   <weekday bands>|<weekend bands>
+// each a ';'-separated list of "HHMM,import,export", e.g.
+//   0100,22,5;0600,45,5;1000,15,2;1500,45,5|0000,22,5
+// An empty weekend part means the weekday bands apply every day.
+
+static bool parse_table(const std::string &part, TouTable &t) {
+  t.n = 0;
+  size_t pos = 0;
+  while (pos < part.size() && t.n < MAX_TOU_BANDS) {
+    size_t end = part.find(';', pos);
+    if (end == std::string::npos)
+      end = part.size();
+    std::string row = part.substr(pos, end - pos);
+    pos = end + 1;
+    if (row.empty())
+      continue;
+    unsigned hhmm;
+    float imp, exp;
+    if (sscanf(row.c_str(), "%u,%f,%f", &hhmm, &imp, &exp) != 3)
+      return false;
+    unsigned h = hhmm / 100, m = hhmm % 100;
+    if (h > 23 || m > 59)
+      return false;
+    t.bands[t.n++] = TouBand{uint16_t(h * 60 + m), imp, exp};
+  }
+  std::sort(t.bands, t.bands + t.n, [](const TouBand &a, const TouBand &b) { return a.start_min < b.start_min; });
+  return t.n > 0;
+}
+
+bool TinkerRing::parse_tou_(const std::string &spec, TouTable &weekday, TouTable &weekend) {
+  size_t bar = spec.find('|');
+  if (!parse_table(spec.substr(0, bar), weekday))
+    return false;
+  std::string we = bar == std::string::npos ? "" : spec.substr(bar + 1);
+  if (we.empty() || !parse_table(we, weekend))
+    weekend = weekday;
+  return true;
+}
+
+static const TouBand &band_at(const TouTable &t, int minute) {
+  // The band that started most recently; before the first start, the last band is still running.
+  const TouBand *b = &t.bands[t.n - 1];
+  for (int i = 0; i < t.n; i++)
+    if (t.bands[i].start_min <= minute)
+      b = &t.bands[i];
+  return *b;
+}
+
+// Colour by rank within the day's bands: cheapest green, dearest red, anything between amber.
+static uint8_t band_descriptor(const TouTable &t, float import_c) {
+  float lo = t.bands[0].import_c, hi = lo;
+  for (int i = 1; i < t.n; i++) {
+    lo = std::min(lo, t.bands[i].import_c);
+    hi = std::max(hi, t.bands[i].import_c);
+  }
+  if (hi - lo < 0.05f)
+    return D_NEUTRAL;
+  if (import_c <= lo + 0.05f)
+    return D_VERY_LOW;
+  if (import_c >= hi - 0.05f)
+    return D_HIGH;
+  return D_NEUTRAL;
+}
+
+void TinkerRing::update_tou_() {
+  uint32_t now = millis();
+  const std::string &spec = this->tou_bands_->state;
+  if (spec != this->tou_spec_) {
+    this->tou_spec_ = spec;
+    this->tou_ok_ = parse_tou_(spec, this->tou_weekday_, this->tou_weekend_);
+    if (!this->tou_ok_ && !spec.empty())
+      ESP_LOGW(TAG, "Time-based bands not understood: '%s'", spec.c_str());
+    this->tou_last_ = 0;
+  }
+  if (this->tou_last_ != 0 && now - this->tou_last_ < 30000)
+    return;
+  this->tou_last_ = now;
+  ESPTime t = this->clock_->now();
+  if (!this->tou_ok_ || !t.is_valid())
+    return;  // no bands yet, or no clock: the price modes show "no data"
+
+  PriceData p;
+  auto table_for = [this](const ESPTime &lt) -> const TouTable & {
+    bool weekend = lt.day_of_week == 1 || lt.day_of_week == 7;  // 1 = Sunday, 7 = Saturday
+    return weekend ? this->tou_weekend_ : this->tou_weekday_;
+  };
+  {
+    const TouTable &tab = table_for(t);
+    const TouBand &b = band_at(tab, t.hour * 60 + t.minute);
+    p.general = b.import_c;
+    p.feed_in = -b.export_c;  // Amber's sign: positive = exporting costs you
+    p.descriptor = band_descriptor(tab, b.import_c);
+  }
+  // One slot per half hour, now first, like Amber's forecast.
+  int n = std::min(this->n_, MAX_LEDS);
+  for (int i = 0; i < n; i++) {
+    ESPTime lt = ESPTime::from_epoch_local(t.timestamp + time_t(i) * 1800);
+    const TouTable &tab = table_for(lt);
+    const TouBand &b = band_at(tab, lt.hour * 60 + lt.minute);
+    p.forecast[i] = b.import_c;
+    p.forecast_desc[i] = band_descriptor(tab, b.import_c);
+  }
+  p.forecast_n = n;
+  p.at = millis();
+  Lock l(this->lock_);
+  this->price_ = p;
 }
 
 PriceData TinkerRing::locked_price_() {
@@ -266,7 +592,7 @@ Settings TinkerRing::snapshot_settings_() {
 }
 
 void TinkerRing::task_loop_() {
-  uint32_t next_inv = 0, next_amber = 0, next_wx = 0;
+  uint32_t next_inv = 0, next_amber = 0, next_wx = 0, next_place = 0;
   std::string last_token, last_loc;
   vTaskDelay(pdMS_TO_TICKS(3000));
 
@@ -285,22 +611,52 @@ void TinkerRing::task_loop_() {
       last_token = s.amber_token;
       next_amber = now;
     }
-    std::string loc_key = s.postcode + "|" + s.location + "|" + s.weather_key;
+    std::string loc_key = place_key_str(s) + "|" + s.location + "|" + s.weather_key;
     if (loc_key != last_loc) {
       last_loc = loc_key;
-      next_wx = now;
+      next_wx = next_place = now;
     }
 
     if (s.inverter == InverterSource::FRONIUS && !s.inverter_host.empty() && int32_t(now - next_inv) >= 0) {
       next_inv = now + (this->fetch_fronius_(s) ? FRONIUS_EVERY_MS : RETRY_MS);
     }
 
-    if (!s.amber_token.empty() && int32_t(now - next_amber) >= 0) {
+    if (s.price == PriceSource::AMBER && !s.amber_token.empty() && int32_t(now - next_amber) >= 0) {
       bool ok = this->fetch_amber_sites_(s) && this->fetch_amber_prices_(s);
       next_amber = millis() + (ok ? AMBER_EVERY_MS : RETRY_MS);
     }
 
     bool weather_allowed = !s.weather_key.empty() || this->allow_free_weather_;
+
+    // Find the owner's place once (for weather and the time zone), whatever the weather source.
+    std::string pkey = place_key_str(s);
+    uint32_t pk = pkey.empty() ? 0 : fnv1_hash(pkey);
+    if (!s.location.empty()) {
+      float la, lo;
+      if (sscanf(s.location.c_str(), "%f , %f", &la, &lo) == 2) {
+        char m[96];
+        snprintf(m, sizeof(m), "Using %.3f, %.3f (location override)", la, lo);
+        this->set_status_(m);
+      } else {
+        this->set_status_("Location override should look like -37.81,144.96");
+      }
+    } else if (pk == 0) {
+      this->set_status_("Enter your suburb or town");
+    } else if (pk == this->place_.key) {
+      char m[140];
+      snprintf(m, sizeof(m), "%s (%.3f, %.3f)", this->place_.label, this->place_.lat, this->place_.lon);
+      this->set_status_(m);
+    } else if (pk == this->place_failed_key_) {
+      // status already says why
+    } else if (!weather_allowed) {
+      this->set_status_("Looking up a place needs an Open-Meteo key, or enter latitude and longitude");
+    } else if (int32_t(now - next_place) >= 0) {
+      this->set_status_("Searching...");
+      bool ok = this->find_place_(s, pkey);
+      next_place = millis() + (ok ? 0 : 30 * 1000);
+      if (ok)
+        next_wx = millis();
+    }
     if (s.weather == WeatherSource::OPEN_METEO && weather_allowed && int32_t(now - next_wx) >= 0) {
       bool ok = this->resolve_location_(s) && this->fetch_weather_(s);
       next_wx = millis() + (ok ? WEATHER_EVERY_MS : 5 * 60 * 1000);
@@ -495,7 +851,7 @@ bool TinkerRing::fetch_amber_prices_(const Settings &s) {
 }
 
 bool TinkerRing::resolve_location_(const Settings &s) {
-  // Manual "lat,lon" wins over the postcode.
+  // Manual "lat,lon" wins over the place.
   if (!s.location.empty()) {
     float la, lo;
     if (sscanf(s.location.c_str(), "%f , %f", &la, &lo) == 2) {
@@ -504,36 +860,130 @@ bool TinkerRing::resolve_location_(const Settings &s) {
       this->lon_ = lo;
       return true;
     }
-  }
-  if (s.postcode.empty())
-    return false;
-  {
-    Lock l(this->lock_);
-    if (this->resolved_for_ == s.postcode && !std::isnan(this->lat_))
-      return true;
-  }
-  std::string url = s.weather_key.empty() ? "https://geocoding-api.open-meteo.com/v1/search?name="
-                                          : "https://customer-geocoding-api.open-meteo.com/v1/search?name=";
-  url += s.postcode + "&countryCode=AU&count=1&format=json";
-  if (!s.weather_key.empty())
-    url += "&apikey=" + s.weather_key;
-  std::string body;
-  if (!this->http_get_(url, {}, body, 8192))
-    return false;
-  JsonDocument doc;
-  if (deserializeJson(doc, body))
-    return false;
-  JsonObject r = doc["results"][0];
-  if (r.isNull()) {
-    ESP_LOGW(TAG, "Postcode %s not found; enter 'lat,lon' in Location instead", s.postcode.c_str());
     return false;
   }
   Lock l(this->lock_);
-  this->lat_ = r["latitude"] | NAN;
-  this->lon_ = r["longitude"] | NAN;
-  this->resolved_for_ = s.postcode;
-  ESP_LOGI(TAG, "Postcode %s -> %.3f,%.3f (%s)", s.postcode.c_str(), this->lat_, this->lon_, r["name"] | "?");
-  return !std::isnan(this->lat_);
+  std::string pkey = place_key_str(s);
+  if (pkey.empty() || fnv1_hash(pkey) != this->place_.key)
+    return false;
+  this->lat_ = this->place_.lat;
+  this->lon_ = this->place_.lon;
+  return true;
+}
+
+void TinkerRing::set_status_(const std::string &msg) {
+  Lock l(this->lock_);
+  this->status_ = msg;
+}
+
+static std::string url_encode(const std::string &in) {
+  static const char *hex = "0123456789ABCDEF";
+  std::string out;
+  for (unsigned char c : in) {
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+      out += char(c);
+    } else {
+      out += '%';
+      out += hex[c >> 4];
+      out += hex[c & 15];
+    }
+  }
+  return out;
+}
+
+// "VIC", "Vic", "Victoria", "nsw", "New South Wales", "Calif" all match their state.
+static bool state_matches(const std::string &admin1, const std::string &want) {
+  if (want.empty())
+    return true;
+  std::string a = trim_lower(admin1);
+  if (a.rfind(want, 0) == 0)
+    return true;
+  std::string initials;
+  bool start = true;
+  for (char c : a) {
+    if (c == ' ' || c == '-') {
+      start = true;
+    } else if (start) {
+      initials += c;
+      start = false;
+    }
+  }
+  if (initials == want)
+    return true;
+  return want == "qld" && a == "queensland";
+}
+
+// Search Open-Meteo for the owner's suburb/town in their country, narrowed by state.
+// Returns false only for a network problem (retry later); "not found" is a final answer.
+bool TinkerRing::find_place_(const Settings &s, const std::string &key) {
+  std::string name = s.place_name;
+  size_t a = name.find_first_not_of(' '), b = name.find_last_not_of(' ');
+  name = name.substr(a, b - a + 1);
+  std::string country = trim_lower(s.place_country);
+  for (auto &c : country)
+    c = toupper((unsigned char) c);
+  std::string url = s.weather_key.empty() ? "https://geocoding-api.open-meteo.com/v1/search?name="
+                                          : "https://customer-geocoding-api.open-meteo.com/v1/search?name=";
+  url += url_encode(name) + "&count=10&language=en&format=json";
+  if (country.size() == 2)
+    url += "&countryCode=" + country;
+  if (!s.weather_key.empty())
+    url += "&apikey=" + s.weather_key;
+  std::string body;
+  if (!this->http_get_(url, {}, body, 16384)) {
+    this->set_status_("Couldn't reach the place search; trying again shortly");
+    return false;
+  }
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) {
+    this->set_status_("Place search gave an unreadable answer; trying again shortly");
+    return false;
+  }
+  std::string want_state = trim_lower(s.place_state);
+  std::string want_name = trim_lower(name);
+  JsonObject best;
+  for (JsonObject r : doc["results"].as<JsonArray>()) {
+    if (!state_matches(r["admin1"] | "", want_state))
+      continue;
+    if (best.isNull())
+      best = r;  // results come most relevant first
+    if (trim_lower(r["name"] | "") == want_name) {
+      best = r;  // an exact name beats a partial one
+      break;
+    }
+  }
+  uint32_t pk = fnv1_hash(key);
+  if (best.isNull()) {
+    std::string m = "Not found: \"" + name + "\"";
+    if (!want_state.empty())
+      m += ", " + s.place_state;
+    m += country.empty() ? "" : " in " + country;
+    m += ". Check the spelling, try a nearby town, or enter latitude and longitude.";
+    ESP_LOGW(TAG, "%s", m.c_str());
+    Lock l(this->lock_);
+    this->status_ = m;
+    this->place_failed_key_ = pk;
+    return true;
+  }
+  SavedPlace p{};
+  p.key = pk;
+  p.lat = best["latitude"] | NAN;
+  p.lon = best["longitude"] | NAN;
+  snprintf(p.tz, sizeof(p.tz), "%s", best["timezone"] | "");
+  std::string label = best["name"] | "?";
+  const char *admin1 = best["admin1"] | "";
+  if (*admin1)
+    label += std::string(", ") + admin1;
+  const char *cn = best["country"] | "";
+  if (*cn)
+    label += std::string(", ") + cn;
+  snprintf(p.label, sizeof(p.label), "%s", label.c_str());
+  ESP_LOGI(TAG, "Location: %s (%.3f, %.3f), time zone %s", p.label, p.lat, p.lon, p.tz);
+  Lock l(this->lock_);
+  this->place_ = p;
+  this->place_dirty_ = true;
+  this->place_failed_key_ = 0;
+  return true;
 }
 
 bool TinkerRing::fetch_weather_(const Settings &s) {
@@ -572,8 +1022,10 @@ bool TinkerRing::fetch_weather_(const Settings &s) {
   if (std::isnan(w.temp_c))
     return false;
   w.at = millis();
+  ESP_LOGI(TAG, "Open-Meteo forecast: %u hours, now %.1f°C, UV %.1f", w.n, w.temp_c, w.uv);
   Lock l(this->lock_);
   this->weather_ = w;
+  this->forecast_tz_ = doc["timezone"] | "";  // the time zone for a manual "lat,lon"
   return true;
 }
 
@@ -960,11 +1412,11 @@ void TinkerRing::render(light::AddressableLight &it) {
           break;
         case Mode::WEATHER:
           this->draw_weather_(now, wx);
-          ok = fresh(wx.at, now);
+          ok = fresh_wx(wx.at, now);
           break;
         case Mode::UV:
           this->draw_uv_(now, wx);
-          ok = fresh(wx.at, now) && !std::isnan(wx.uv);
+          ok = fresh_wx(wx.at, now) && !std::isnan(wx.uv);
           break;
         case Mode::TIMER:
           this->draw_timer_(now);

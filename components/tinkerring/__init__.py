@@ -8,7 +8,7 @@ background FreeRTOS task so slow HTTPS calls never stall the main loop.
 
 import esphome.codegen as cg
 import esphome.config_validation as cv
-from esphome.components import http_request, number, select, switch, text, time
+from esphome.components import http_request, number, select, switch, text, text_sensor, time
 from esphome.const import CONF_ID, CONF_TIME_ID
 
 CODEOWNERS = ["@tinkerandcodeau"]
@@ -22,13 +22,18 @@ CONF_HTTP_REQUEST_ID = "http_request_id"
 
 # select entities
 CONF_MODE_SELECT = "mode_select"
+CONF_PRICE_SOURCE_SELECT = "price_source_select"
 CONF_INVERTER_SOURCE_SELECT = "inverter_source_select"
 CONF_WEATHER_SOURCE_SELECT = "weather_source_select"
 CONF_TIMEZONE_SELECT = "timezone_select"
 # text entities
+CONF_TOU_BANDS = "tou_bands"
 CONF_AMBER_TOKEN = "amber_token"
 CONF_INVERTER_HOST = "inverter_host"
-CONF_POSTCODE = "postcode"
+CONF_PLACE_NAME = "place_name"
+CONF_PLACE_STATE = "place_state"
+CONF_PLACE_COUNTRY = "place_country"
+CONF_LOCATION_STATUS = "location_status"
 CONF_LOCATION = "location"
 CONF_WEATHER_API_KEY = "weather_api_key"
 # number entities
@@ -40,15 +45,20 @@ CONF_MAX_CURRENT = "max_current_ma"
 CONF_NUM_LEDS = "num_leds"
 # switch entities
 CONF_REVERSE = "reverse_switch"
+CONF_GRID_EXPORT_POSITIVE = "grid_export_positive_switch"
+CONF_BATTERY_CHARGE_POSITIVE = "battery_charge_positive_switch"
 CONF_ALLOW_FREE_WEATHER = "allow_free_weather"
 
 _SELECTS = [
     CONF_MODE_SELECT,
+    CONF_PRICE_SOURCE_SELECT,
     CONF_INVERTER_SOURCE_SELECT,
     CONF_WEATHER_SOURCE_SELECT,
     CONF_TIMEZONE_SELECT,
 ]
-_TEXTS = [CONF_AMBER_TOKEN, CONF_INVERTER_HOST, CONF_POSTCODE, CONF_LOCATION, CONF_WEATHER_API_KEY]
+_TEXTS = [CONF_TOU_BANDS, CONF_AMBER_TOKEN, CONF_INVERTER_HOST, CONF_PLACE_NAME, CONF_PLACE_STATE, CONF_PLACE_COUNTRY, CONF_LOCATION, CONF_WEATHER_API_KEY]
+_HA_TEXTS = ["ha_grid_entity", "ha_solar_entity", "ha_load_entity", "ha_battery_entity", "ha_soc_entity"]
+_SWITCHES = [CONF_REVERSE, CONF_GRID_EXPORT_POSITIVE, CONF_BATTERY_CHARGE_POSITIVE]
 _NUMBERS = [CONF_FULL_SCALE_KW, CONF_PRICE_FULL_SCALE, CONF_TIMER_MINUTES, CONF_LED_OFFSET]
 
 CONFIG_SCHEMA = cv.Schema(
@@ -58,8 +68,12 @@ CONFIG_SCHEMA = cv.Schema(
         cv.GenerateID(CONF_TIME_ID): cv.use_id(time.RealTimeClock),
         **{cv.Required(k): cv.use_id(select.Select) for k in _SELECTS},
         **{cv.Required(k): cv.use_id(text.Text) for k in _TEXTS},
+        **{cv.Optional(k): cv.use_id(text.Text) for k in _HA_TEXTS},
         **{cv.Required(k): cv.use_id(number.Number) for k in _NUMBERS},
         cv.Required(CONF_REVERSE): cv.use_id(switch.Switch),
+        cv.Optional(CONF_LOCATION_STATUS): cv.use_id(text_sensor.TextSensor),
+        cv.Optional(CONF_GRID_EXPORT_POSITIVE): cv.use_id(switch.Switch),
+        cv.Optional(CONF_BATTERY_CHARGE_POSITIVE): cv.use_id(switch.Switch),
         # Hobby builds may use Open-Meteo's free, non-commercial API with no key.
         # Leave this false on units you sell.
         cv.Optional(CONF_ALLOW_FREE_WEATHER, default=False): cv.boolean,
@@ -78,7 +92,9 @@ async def to_code(config):
     cg.add(var.set_http(await cg.get_variable(config[CONF_HTTP_REQUEST_ID])))
     cg.add(var.set_clock(await cg.get_variable(config[CONF_TIME_ID])))
 
-    for key in _SELECTS + _TEXTS + _NUMBERS + [CONF_REVERSE]:
+    for key in _SELECTS + _TEXTS + _NUMBERS + _HA_TEXTS + _SWITCHES + [CONF_LOCATION_STATUS]:
+        if key not in config:
+            continue
         ent = await cg.get_variable(config[key])
         cg.add(getattr(var, f"set_{key.removesuffix('_select').removesuffix('_switch')}")(ent))
 

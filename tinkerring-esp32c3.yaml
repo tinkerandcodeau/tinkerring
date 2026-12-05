@@ -6,14 +6,14 @@
 #   Mode button = the board's BOOT button, reached with a paperclip through the pinhole in the foot
 
 substitutions:
-  firmware_version: "1.0.2"
+  firmware_version: "1.1.0"
   led_pin: GPIO10
   button_pin: GPIO9
   # Change to your GitHub user/org, or your own HTTPS server (e.g. https://updates.tinkerandcode.com.au)
   manifest_url: https://tinkerandcodeau.github.io/tinkerring/firmware/tinkerring-esp32c3/manifest.json
   dashboard_import_url: github://tinkerandcodeau/tinkerring/tinkerring-esp32c3.yaml@main
   component_source: github://tinkerandcodeau/tinkerring@main
-  allow_free_weather: "false"   # true ONLY for personal, non-commercial builds
+  allow_free_weather: "true"   # true ONLY for personal, non-commercial builds
   max_current_ma: "450"
   num_leds: "16"           # 16 x WS2812 ring, 68 mm OD (case version B)
 

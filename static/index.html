@@ -34,7 +34,7 @@
     <h2>Connect to Wi-Fi</h2>
     <p>When it is new, or after a reset, the ring breathes <b>purple</b>. Pick one way to connect it:</p>
     <ol>
-      <li><b>Phone:</b> join the Wi-Fi network <code>TinkerRing-xxxxxx</code>. A page opens. Choose your home network and type its password.</li>
+      <li><b>Phone:</b> join the Wi-Fi network <code>tinkerring-xxxxxx</code> (the last 6 characters are unique to your ring). A page opens. Choose your home network (2.4 GHz) and type its password.</li>
       <li><b>Computer:</b> plug the ring in with a USB-C data cable, then click <i>Connect</i> below (Chrome or Edge).</li>
       <li><b>Home Assistant:</b> the ring appears under <i>Discovered</i> by Bluetooth (Improv). It also appears as an ESPHome device once it is on your Wi-Fi.</li>
     </ol>
@@ -47,20 +47,21 @@
 
   <div class="card">
     <h2>Settings</h2>
-    <p>Once the ring is online, open <code>http://tinkerring-xxxxxx.local</code> (the last 6 characters are printed on the base),
-       or find its IP address in your router. You can set:</p>
+    <p>Once the ring is online, open <code>http://tinkerring-xxxxxx.local</code>, using the same 6 characters as its Wi-Fi hotspot,
+       or find its IP address in your router. The settings page has a section for each kind of data:</p>
     <ul>
-      <li><b>Amber API token</b>: create one at app.amber.com.au → Developers.</li>
-      <li><b>Solar data source</b>: <i>Fronius (local)</i> plus the inverter's IP address, or <i>Home Assistant</i>.</li>
-      <li><b>Postcode</b> and <b>Time zone</b>.</li>
-      <li><b>Mode</b>: which display the ring shows. The button also steps through them.</li>
+      <li><b>Electricity price</b>: <i>Time-based</i> (enter the bands and prices from your bill, with separate weekend prices if your plan has them) or <i>Amber</i> (paste your own Amber API token).</li>
+      <li><b>Solar</b>: <i>Fronius (local)</i> with the inverter's IP address, or <i>Home Assistant</i> with your power sensors (any inverter).</li>
+      <li><b>Location</b>: your suburb or town, state and country. The ring looks it up once, shows the place it found, and uses it for the weather and to set its clock's time zone.</li>
+      <li><b>Weather</b>: <i>Home Assistant</i> with your weather entity, or <i>Open-Meteo</i> for your location (needs an Open-Meteo key).</li>
+      <li><b>Display</b>: which display the ring shows, brightness, and the timer. The button also steps through the displays.</li>
     </ul>
-    <p class="muted">Button: click = next mode · double-click = timer start/pause · hold 2 s = dismiss.</p>
+    <p class="muted">Button (paperclip in the pinhole): click = next display · double-click = timer start/pause · hold 2 s = dismiss · hold 10 s = forget Wi-Fi and start setup again.</p>
   </div>
 
   <div class="card">
     <h2>Updates</h2>
-    <p>The ring checks for new firmware every 6 hours and installs it automatically. You can turn this off on the settings page.</p>
+    <p>The ring checks for new firmware every 6 hours and installs it automatically. You can turn this off on the settings page, then use <i>Check now</i> and <i>Install update</i> there whenever you like.</p>
   </div>
 
   <p><small>Prices come from your own Amber account. Weather data, when enabled with your own key, is
