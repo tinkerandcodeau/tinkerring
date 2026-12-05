@@ -386,6 +386,29 @@ button:
       - lambda: id(tinker).notify("#00C8FF", "spin", 5);
     web_server:
       sorting_group_id: grp_setup
+  # The settings page shows the update entity but has no install control, so these
+  # buttons are how a unit without Home Assistant updates by hand.
+  - platform: template
+    name: "Check for updates"
+    icon: mdi:cloud-search
+    on_press:
+      - component.update: fw_update
+    web_server:
+      sorting_group_id: grp_system
+  - platform: template
+    name: "Install update"
+    icon: mdi:cloud-download
+    on_press:
+      - if:
+          condition:
+            lambda: return id(fw_update).state == update::UPDATE_STATE_AVAILABLE;
+          then:
+            - logger.log: "Installing firmware update (button)"
+            - update.perform: fw_update
+          else:
+            - logger.log: "Install update pressed, but no update is available"
+    web_server:
+      sorting_group_id: grp_system
   - platform: restart
     name: Restart
     web_server:

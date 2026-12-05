@@ -6,7 +6,7 @@
 #   Mode button = the board's BOOT button
 
 substitutions:
-  firmware_version: "1.0.1"
+  firmware_version: "1.0.2"
   led_pin: GPIO4
   button_pin: GPIO0
   manifest_url: https://tinkerandcodeau.github.io/tinkerring/firmware/tinkerring-esp32s3/manifest.json
