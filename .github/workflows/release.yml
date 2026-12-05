@@ -6,6 +6,15 @@ name: Release
 on:
   release:
     types: [published]
+  # Re-publish an existing release from scratch (Actions -> Release -> Run workflow).
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish, e.g. v1.0.0"
+        required: true
+
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
 
 permissions:
   contents: write   # attach binaries to the release
@@ -28,6 +37,8 @@ jobs:
             chip: ESP32-S3
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -40,8 +51,8 @@ jobs:
       - name: Check the tag matches firmware_version
         run: |
           v=$(sed -nE 's/^ *firmware_version: *"([^"]+)".*/\1/p' ${{ matrix.board }}.yaml)
-          echo "firmware_version=$v, tag=${{ github.event.release.tag_name }}"
-          test "v$v" = "${{ github.event.release.tag_name }}"
+          echo "firmware_version=$v, tag=$TAG"
+          test "v$v" = "$TAG"
           echo "VERSION=$v" >> "$GITHUB_ENV"
 
       - run: esphome -s component_source components compile ${{ matrix.board }}.yaml
@@ -50,7 +61,7 @@ jobs:
         env:
           BOARD: ${{ matrix.board }}
           CHIP: ${{ matrix.chip }}
-          RELEASE_URL: ${{ github.event.release.html_url }}
+          RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ env.TAG }}
           SUMMARY: ${{ github.event.release.name }}
         run: |
           out=site/firmware/$BOARD
@@ -69,7 +80,7 @@ jobs:
       - name: Attach binaries to the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" site/firmware/${{ matrix.board }}/*.bin --clobber
+        run: gh release upload "$TAG" site/firmware/${{ matrix.board }}/*.bin --clobber
 
   publish:
     needs: build
@@ -79,6 +90,8 @@ jobs:
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
       - uses: actions/download-artifact@v4
         with:
           path: site/firmware
