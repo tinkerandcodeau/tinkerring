@@ -66,9 +66,12 @@ jobs:
         run: |
           out=site/firmware/$BOARD
           mkdir -p "$out"
-          bin=.esphome/build/tinkerring/.pioenvs/tinkerring
-          cp $bin/firmware.factory.bin "$out/$BOARD-$VERSION.factory.bin"
-          cp $bin/firmware.ota.bin "$out/$BOARD-$VERSION.ota.bin"
+          # The output folder moves between ESPHome versions, so look for it.
+          factory=$(find .esphome/build -name firmware.factory.bin | head -1)
+          bin=$(dirname "$factory")
+          echo "binaries in $bin"
+          cp "$bin/firmware.factory.bin" "$out/$BOARD-$VERSION.factory.bin"
+          cp "$bin/firmware.ota.bin" "$out/$BOARD-$VERSION.ota.bin"
           python3 scripts/write_manifest.py "$out" "$BOARD" "$CHIP" "$VERSION" > "$out/manifest.json"
           cat "$out/manifest.json"
 
