@@ -43,7 +43,7 @@ improv_serial:
 
 esp32_ble:
 
-esp32_improv:
+improv_ble:
   authorizer: none
 
 # Home Assistant integration is optional. No encryption key is baked in, so HA can
@@ -171,7 +171,7 @@ light:
     icon: mdi:circle-double
     pin: ${led_pin}
     chipset: WS2812
-    rgb_order: GRB
+    channel_colors: GRB
     num_leds: ${num_leds}
     restore_mode: RESTORE_DEFAULT_ON
     default_transition_length: 0s
