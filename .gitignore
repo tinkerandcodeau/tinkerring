@@ -1,0 +1,12 @@
+# Case design lives outside the public firmware repo.
+case/
+docs/img/
+
+# ESPHome build output and secrets
+.esphome/
+secrets.yaml
+site/
+
+.DS_Store
+__pycache__/
+*.pyc

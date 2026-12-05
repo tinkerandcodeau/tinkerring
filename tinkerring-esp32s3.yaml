@@ -1,0 +1,27 @@
+# TinkerRing on an ESP32-S3 (Waveshare ESP32-S3-Zero, or any S3 board with 4 MB+ flash).
+#
+# Wiring (case version B: board in the foot, 3 wires from the ring):
+#   GPIO4 -> 330 R -> ring DIN
+#   5V (USB) -> ring 5V, GND -> ring GND; 100 uF electrolytic across 5V/GND at the board (stripe = GND)
+#   Mode button = the board's BOOT button
+
+substitutions:
+  firmware_version: "1.0.0"
+  led_pin: GPIO4
+  button_pin: GPIO0
+  manifest_url: https://tinkerandcodeau.github.io/tinkerring/firmware/tinkerring-esp32s3/manifest.json
+  dashboard_import_url: github://tinkerandcodeau/tinkerring/tinkerring-esp32s3.yaml@main
+  component_source: github://tinkerandcodeau/tinkerring@main
+  allow_free_weather: "false"
+  max_current_ma: "450"
+  num_leds: "16"           # 16 x WS2812 ring, 68 mm OD (case version B)
+
+esp32:
+  variant: esp32s3
+  board: esp32-s3-devkitc-1
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+packages:
+  core: !include common/tinkerring-core.yaml

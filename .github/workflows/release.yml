@@ -1,0 +1,95 @@
+name: Release
+
+# Publish a GitHub release tagged v<firmware_version> to build both chips, attach the
+# binaries to the release, and publish the OTA + web-installer manifests to GitHub Pages.
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write   # attach binaries to the release
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - board: tinkerring-esp32c3
+            chip: ESP32-C3
+          - board: tinkerring-esp32s3
+            chip: ESP32-S3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ matrix.board }}-${{ hashFiles('requirements.txt') }}
+      - run: pip install -r requirements.txt
+
+      - name: Check the tag matches firmware_version
+        run: |
+          v=$(sed -nE 's/^ *firmware_version: *"([^"]+)".*/\1/p' ${{ matrix.board }}.yaml)
+          echo "firmware_version=$v, tag=${{ github.event.release.tag_name }}"
+          test "v$v" = "${{ github.event.release.tag_name }}"
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+
+      - run: esphome -s component_source components compile ${{ matrix.board }}.yaml
+
+      - name: Collect firmware and write the manifest
+        env:
+          BOARD: ${{ matrix.board }}
+          CHIP: ${{ matrix.chip }}
+          RELEASE_URL: ${{ github.event.release.html_url }}
+          SUMMARY: ${{ github.event.release.name }}
+        run: |
+          out=site/firmware/$BOARD
+          mkdir -p "$out"
+          bin=.esphome/build/tinkerring/.pioenvs/tinkerring
+          cp $bin/firmware.factory.bin "$out/$BOARD-$VERSION.factory.bin"
+          cp $bin/firmware.ota.bin "$out/$BOARD-$VERSION.ota.bin"
+          python3 scripts/write_manifest.py "$out" "$BOARD" "$CHIP" "$VERSION" > "$out/manifest.json"
+          cat "$out/manifest.json"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.board }}
+          path: site/firmware/${{ matrix.board }}
+
+      - name: Attach binaries to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" site/firmware/${{ matrix.board }}/*.bin --clobber
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: site/firmware
+      - name: Assemble the site
+        run: |
+          cp static/index.html site/
+          python3 scripts/merge_manifests.py site/firmware > site/firmware/manifest.json
+          find site -type f | sort
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4

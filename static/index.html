@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TinkerRing — set up your ring</title>
+  <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+  <style>
+    :root { --ink:#1d1b19; --paper:#f6f2ea; --accent:#e8731a; --muted:#6b645c; }
+    * { box-sizing: border-box; }
+    body { margin:0; font: 17px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--ink); background:var(--paper); }
+    main { max-width: 680px; margin: 0 auto; padding: 48px 22px 64px; }
+    h1 { font-size: 2.1rem; margin: 0 0 4px; letter-spacing: -0.02em; }
+    .tag { color: var(--muted); margin: 0 0 32px; }
+    .ring { width: 120px; height: 120px; border-radius: 50%; margin: 0 0 28px;
+            background: conic-gradient(#00e65a 0 35%, #ffbe00 35% 55%, #ff5000 55% 70%, #2a2622 70%);
+            -webkit-mask: radial-gradient(circle, transparent 47px, #000 48px);
+                    mask: radial-gradient(circle, transparent 47px, #000 48px); }
+    ol { padding-left: 1.2em; } li { margin-bottom: 12px; }
+    .card { background:#fff; border-radius: 14px; padding: 22px 24px; margin: 24px 0; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+    esp-web-install-button button[slot="activate"] { background: var(--accent); color:#fff; border:0; border-radius: 10px;
+            padding: 12px 22px; font: 600 1rem system-ui; cursor: pointer; }
+    small, .muted { color: var(--muted); }
+    code { background:#efe9df; padding: 1px 5px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+<main>
+  <div class="ring" aria-hidden="true"></div>
+  <h1>TinkerRing</h1>
+  <p class="tag">Solar, price and weather at a glance. Made in Melbourne by Tinker &amp; Code.</p>
+
+  <div class="card">
+    <h2>Connect to Wi-Fi</h2>
+    <p>When it is new, or after a reset, the ring breathes <b>purple</b>. Pick one way to connect it:</p>
+    <ol>
+      <li><b>Phone:</b> join the Wi-Fi network <code>TinkerRing-xxxxxx</code>. A page opens. Choose your home network and type its password.</li>
+      <li><b>Computer:</b> plug the ring in with a USB-C data cable, then click <i>Connect</i> below (Chrome or Edge).</li>
+      <li><b>Home Assistant:</b> the ring appears under <i>Discovered</i> by Bluetooth (Improv). It also appears as an ESPHome device once it is on your Wi-Fi.</li>
+    </ol>
+    <esp-web-install-button manifest="firmware/manifest.json">
+      <button slot="activate">Connect</button>
+      <span slot="unsupported">Use Chrome or Edge on a computer to connect over USB.</span>
+      <span slot="not-allowed">This page must be opened over HTTPS.</span>
+    </esp-web-install-button>
+  </div>
+
+  <div class="card">
+    <h2>Settings</h2>
+    <p>Once the ring is online, open <code>http://tinkerring-xxxxxx.local</code> (the last 6 characters are printed on the base),
+       or find its IP address in your router. You can set:</p>
+    <ul>
+      <li><b>Amber API token</b>: create one at app.amber.com.au → Developers.</li>
+      <li><b>Solar data source</b>: <i>Fronius (local)</i> plus the inverter's IP address, or <i>Home Assistant</i>.</li>
+      <li><b>Postcode</b> and <b>Time zone</b>.</li>
+      <li><b>Mode</b>: which display the ring shows. The button also steps through them.</li>
+    </ul>
+    <p class="muted">Button: click = next mode · double-click = timer start/pause · hold 2 s = dismiss.</p>
+  </div>
+
+  <div class="card">
+    <h2>Updates</h2>
+    <p>The ring checks for new firmware every 6 hours and installs it automatically. You can turn this off on the settings page.</p>
+  </div>
+
+  <p><small>Prices come from your own Amber account. Weather data, when enabled with your own key, is
+    <a href="https://open-meteo.com/">weather data by Open-Meteo.com</a> (CC BY 4.0). Displays are a guide only.
+    Do not rely on them for safety or financial decisions.</small></p>
+</main>
+</body>
+</html>

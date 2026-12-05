@@ -1,0 +1,490 @@
+# TinkerRing shared configuration. Board files (tinkerring-esp32c3.yaml, tinkerring-esp32s3.yaml)
+# set the substitutions and include this package.
+#
+# Required substitutions: led_pin, button_pin, num_leds, manifest_url, component_source
+
+esphome:
+  name: tinkerring
+  friendly_name: TinkerRing
+  name_add_mac_suffix: true
+  project:
+    name: tinkerandcode.tinkerring
+    version: "${firmware_version}"
+  on_boot:
+    - priority: -100
+      then:
+        - light.turn_on:
+            id: ring
+            effect: TinkerRing
+            brightness: 60%
+
+external_components:
+  - source: ${component_source}
+    components: [tinkerring]
+
+logger:
+  level: INFO
+
+# --- Wi-Fi onboarding -------------------------------------------------------
+# No credentials are baked in. On first boot the ring breathes purple and
+# offers three ways in:
+#   * Improv over USB serial  (web installer / ESPHome web)
+#   * Improv over Bluetooth   (Home Assistant companion app, improv-wifi.com)
+#   * "TinkerRing-xxxxxx" hotspot with a captive portal
+wifi:
+  ap:
+    ssid: "TinkerRing"
+  on_connect:
+    - lambda: id(tinker).refresh_all();
+
+captive_portal:
+
+improv_serial:
+
+esp32_ble:
+
+esp32_improv:
+  authorizer: none
+
+# Home Assistant integration is optional. No encryption key is baked in, so HA can
+# adopt the unit; HA users who want encryption can set one after adoption.
+api:
+  reboot_timeout: 0s   # keep running happily without Home Assistant
+  actions:
+    - action: set_power
+      variables:
+        grid_w: float
+        solar_w: float
+        load_w: float
+        battery_w: float
+        battery_soc: float
+      then:
+        - lambda: id(tinker).push_power(grid_w, solar_w, load_w, battery_w, battery_soc);
+    - action: set_weather
+      variables:
+        temperature: float
+        uv_index: float
+      then:
+        - lambda: id(tinker).push_weather(temperature, uv_index);
+    - action: notify
+      variables:
+        color: string      # "#RRGGBB"
+        pattern: string    # pulse | solid | flash | spin
+        seconds: float
+      then:
+        - lambda: id(tinker).notify(color, pattern, seconds);
+    - action: start_timer
+      variables:
+        minutes: float
+      then:
+        - lambda: id(tinker).timer_start(minutes);
+
+# Adoption in the ESPHome dashboard pulls this config from GitHub.
+dashboard_import:
+  package_import_url: ${dashboard_import_url}
+  import_full_config: false
+
+# --- Settings page ------------------------------------------------------------
+# Every entity below appears on http://tinkerring-xxxxxx.local and in Home Assistant.
+web_server:
+  port: 80
+  version: 3
+  local: true          # works with no internet (captive portal, fresh installs)
+  sorting_groups:
+    - id: grp_display
+      name: "Display"
+      sorting_weight: 10
+    - id: grp_data
+      name: "Data sources"
+      sorting_weight: 20
+    - id: grp_setup
+      name: "Setup"
+      sorting_weight: 30
+    - id: grp_system
+      name: "Firmware"
+      sorting_weight: 40
+
+# --- Updates --------------------------------------------------------------------
+http_request:
+  id: http
+  verify_ssl: true
+  timeout: 10s
+  buffer_size_rx: 2048
+
+ota:
+  - platform: esphome      # pushes from your own ESPHome dashboard
+  - platform: http_request # pulls from the published manifest
+
+update:
+  - platform: http_request
+    id: fw_update
+    name: Firmware
+    source: ${manifest_url}
+    update_interval: 6h
+    web_server:
+      sorting_group_id: grp_system
+
+switch:
+  - platform: template
+    id: auto_update
+    name: "Install updates automatically"
+    icon: mdi:update
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_system
+  - platform: template
+    id: ring_reverse
+    name: "Reverse direction"
+    icon: mdi:rotate-left
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_setup
+
+interval:
+  - interval: 6h
+    startup_delay: 10min
+    then:
+      - if:
+          condition:
+            and:
+              - switch.is_on: auto_update
+              - lambda: return id(fw_update).state == update::UPDATE_STATE_AVAILABLE;
+          then:
+            - logger.log: "Installing firmware update"
+            - update.perform: fw_update
+
+# --- Clock -------------------------------------------------------------------------
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: Australia/Melbourne   # default; the Time zone setting overrides at runtime
+
+# --- The ring ----------------------------------------------------------------------
+light:
+  - platform: esp32_rmt_led_strip
+    id: ring
+    name: Ring
+    icon: mdi:circle-double
+    pin: ${led_pin}
+    chipset: WS2812
+    rgb_order: GRB
+    num_leds: ${num_leds}
+    restore_mode: RESTORE_DEFAULT_ON
+    default_transition_length: 0s
+    gamma_correct: 2.8
+    effects:
+      - addressable_lambda:
+          name: TinkerRing
+          update_interval: 20ms
+          lambda: id(tinker).render(it);
+    web_server:
+      sorting_group_id: grp_display
+
+# --- Controls ----------------------------------------------------------------------
+select:
+  - platform: template
+    id: mode
+    name: Mode
+    icon: mdi:palette
+    optimistic: true
+    restore_value: true
+    initial_option: "Clock"
+    # Order must match MODE_NAMES in tinkerring.cpp.
+    options:
+      - "Grid flow"
+      - "Solar"
+      - "Battery"
+      - "Amber price"
+      - "Price forecast"
+      - "Weather"
+      - "UV index"
+      - "Timer"
+      - "Clock"
+    web_server:
+      sorting_group_id: grp_display
+  - platform: template
+    id: inverter_source
+    name: "Solar data source"
+    icon: mdi:solar-power-variant
+    optimistic: true
+    restore_value: true
+    initial_option: "None"
+    options: ["None", "Fronius (local)", "Home Assistant"]
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_data
+  - platform: template
+    id: weather_source
+    name: "Weather data source"
+    icon: mdi:weather-partly-cloudy
+    optimistic: true
+    restore_value: true
+    initial_option: "Off"
+    options: ["Off", "Open-Meteo", "Home Assistant"]
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_data
+  - platform: template
+    id: timezone_sel
+    name: "Time zone"
+    icon: mdi:map-clock
+    optimistic: true
+    restore_value: true
+    initial_option: "Melbourne / Sydney / Canberra / Hobart"
+    options:
+      - "Auto (from Home Assistant)"
+      - "Melbourne / Sydney / Canberra / Hobart"
+      - "Brisbane"
+      - "Adelaide"
+      - "Darwin"
+      - "Perth"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_setup
+
+text:
+  - platform: template
+    id: amber_token
+    name: "Amber API token"
+    icon: mdi:key
+    mode: password
+    optimistic: true
+    restore_value: true
+    max_length: 64
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_data
+  - platform: template
+    id: inverter_host
+    name: "Inverter IP address"
+    icon: mdi:ip-network
+    mode: text
+    optimistic: true
+    restore_value: true
+    max_length: 64
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_data
+  - platform: template
+    id: postcode
+    name: Postcode
+    icon: mdi:map-marker
+    mode: text
+    optimistic: true
+    restore_value: true
+    max_length: 4
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_data
+  - platform: template
+    id: location
+    name: "Location override (lat,lon)"
+    icon: mdi:crosshairs-gps
+    mode: text
+    optimistic: true
+    restore_value: true
+    max_length: 32
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_data
+  - platform: template
+    id: weather_key
+    name: "Open-Meteo API key"
+    icon: mdi:key-variant
+    mode: password
+    optimistic: true
+    restore_value: true
+    max_length: 64
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_data
+
+number:
+  - platform: template
+    id: full_scale_kw
+    name: "Full ring = kW"
+    icon: mdi:flash
+    optimistic: true
+    restore_value: true
+    initial_value: 5
+    min_value: 1
+    max_value: 30
+    step: 0.5
+    unit_of_measurement: kW
+    mode: box
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_display
+  - platform: template
+    id: price_full_scale
+    name: "Full ring = cents per kWh"
+    icon: mdi:currency-usd
+    optimistic: true
+    restore_value: true
+    initial_value: 50
+    min_value: 10
+    max_value: 200
+    step: 5
+    unit_of_measurement: c/kWh
+    mode: box
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_display
+  - platform: template
+    id: timer_minutes
+    name: "Timer length"
+    icon: mdi:timer-outline
+    optimistic: true
+    restore_value: true
+    initial_value: 10
+    min_value: 1
+    max_value: 240
+    step: 1
+    unit_of_measurement: min
+    mode: box
+    web_server:
+      sorting_group_id: grp_display
+  - platform: template
+    id: led_offset
+    name: "Top LED"
+    icon: mdi:format-rotate-90
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    min_value: 0
+    max_value: 23
+    step: 1
+    mode: box
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_setup
+
+button:
+  - platform: template
+    name: "Timer start or pause"
+    icon: mdi:play-pause
+    on_press:
+      - lambda: id(tinker).timer_toggle();
+    web_server:
+      sorting_group_id: grp_display
+  - platform: template
+    name: "Timer cancel"
+    icon: mdi:stop
+    on_press:
+      - lambda: id(tinker).timer_cancel();
+    web_server:
+      sorting_group_id: grp_display
+  - platform: template
+    name: "Test notification"
+    icon: mdi:bell-ring
+    entity_category: diagnostic
+    on_press:
+      - lambda: id(tinker).notify("#00C8FF", "spin", 5);
+    web_server:
+      sorting_group_id: grp_setup
+  - platform: restart
+    name: Restart
+    web_server:
+      sorting_group_id: grp_system
+  - platform: factory_reset
+    name: "Factory reset"
+    web_server:
+      sorting_group_id: grp_system
+
+# Physical button (the board's BOOT button, or your own):
+#   click: next mode   double-click: timer start/pause   hold 2 s: dismiss alert / cancel timer
+#   hold 10 s (paperclip in the pinhole on the foot): forget Wi-Fi and restart into setup
+binary_sensor:
+  - platform: gpio
+    id: btn
+    pin:
+      number: ${button_pin}
+      mode: INPUT_PULLUP
+      inverted: true
+      ignore_strapping_warning: true
+    filters:
+      - delayed_on_off: 20ms
+    on_multi_click:
+      - timing:
+          - ON for at most 0.6s
+          - OFF for at most 0.35s
+          - ON for at most 0.6s
+          - OFF for at least 0.2s
+        then:
+          - lambda: id(tinker).timer_toggle();
+      - timing:
+          - ON for at most 0.6s
+          - OFF for at least 0.35s
+        then:
+          - lambda: id(tinker).next_mode();
+      - timing:
+          - ON for at least 2s
+        then:
+          - lambda: |-
+              id(tinker).dismiss();
+              id(tinker).timer_cancel();
+      - timing:
+          - ON for at least 10s
+        then:
+          - logger.log: "Button held 10 s: clearing Wi-Fi and restarting into setup"
+          - lambda: |-
+              wifi::global_wifi_component->save_wifi_sta("", "");
+              App.safe_reboot();
+
+sensor:
+  - platform: template
+    name: "Amber general price"
+    unit_of_measurement: c/kWh
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: return id(tinker).price_now();
+    web_server:
+      sorting_group_id: grp_data
+  - platform: template
+    name: "Amber feed-in price"
+    unit_of_measurement: c/kWh
+    accuracy_decimals: 1
+    update_interval: 60s
+    lambda: return id(tinker).feed_in_now();
+    web_server:
+      sorting_group_id: grp_data
+  - platform: wifi_signal
+    name: "Wi-Fi signal"
+    update_interval: 120s
+    entity_category: diagnostic
+
+text_sensor:
+  - platform: version
+    name: "ESPHome version"
+    hide_timestamp: true
+  - platform: template
+    name: "Firmware version"
+    entity_category: diagnostic
+    lambda: return {"${firmware_version}"};
+    update_interval: never
+
+tinkerring:
+  id: tinker
+  http_request_id: http
+  time_id: sntp_time
+  mode_select: mode
+  inverter_source_select: inverter_source
+  weather_source_select: weather_source
+  timezone_select: timezone_sel
+  amber_token: amber_token
+  inverter_host: inverter_host
+  postcode: postcode
+  location: location
+  weather_api_key: weather_key
+  full_scale_kw: full_scale_kw
+  price_full_scale: price_full_scale
+  timer_minutes: timer_minutes
+  led_offset: led_offset
+  reverse_switch: ring_reverse
+  allow_free_weather: ${allow_free_weather}
+  max_current_ma: ${max_current_ma}
+  num_leds: ${num_leds}
