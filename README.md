@@ -75,14 +75,3 @@ esphome -s component_source components run tinkerring-esp32c3.yaml
 ```
 
 `-s component_source components` builds against your working copy instead of GitHub `main`.
-
-## Hardware (per unit)
-
-* WS2812B ring, 16 LEDs (8–48 supported: set `num_leds` in the board file)
-* ESP32-C3 Super Mini (or an ESP32-S3: see `tinkerring-esp32s3.yaml`)
-* 330 Ω resistor in the data line, at the board
-* 100 µF 16 V electrolytic across 5V/GND at the board (stripe = GND)
-* Wiring: GPIO10 (C3) / GPIO4 (S3) → 330 Ω → ring DIN; 5V → ring 5V; GND → ring GND
-* Firmware caps LED current at `max_current_ma` (450 mA default), so any 1 A USB-C supply works.
-
-The case is designed separately and is not part of this repository.
