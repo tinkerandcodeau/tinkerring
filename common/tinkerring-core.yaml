@@ -465,7 +465,7 @@ text_sensor:
     name: "Firmware version"
     entity_category: diagnostic
     lambda: return {"${firmware_version}"};
-    update_interval: never
+    update_interval: 1h   # published once at boot, then hourly
 
 tinkerring:
   id: tinker
