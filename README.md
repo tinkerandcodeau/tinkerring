@@ -1,6 +1,6 @@
 # TinkerRing
 
-A 16-LED ring (any count from 8 to 48 via `num_leds`) that shows solar and grid flow, Amber prices, battery charge, weather and UV, a
+A 16-LED ring (any count from 8 to 48 via `num_leds`) that shows solar and grid flow, electricity prices (time-based or Amber), battery charge, weather and UV, a
 timer, a clock and Home Assistant notifications. It runs ESPHome on an ESP32-C3 or ESP32-S3, and
 works with or without Home Assistant. A Tinker & Code product.
 
@@ -12,8 +12,12 @@ tinkerring-esp32s3.yaml      board file: ESP32-S3 (Zero or DevKit)
 common/tinkerring-core.yaml  everything shared: Wi-Fi setup, settings page, updates, modes
 components/tinkerring/       C++ external component: data fetching + ring rendering
 static/index.html            setup/installer page published to GitHub Pages
+web/settings.js              the ring's own settings page (served offline by the ring)
+demo/                        settings page demo for GitHub Pages: sample values + a stand-in ring
 scripts/write_manifest.py    writes each chip's OTA / installer manifest
 scripts/merge_manifests.py   joins the per-chip manifests for the web installer
+scripts/build_demo.py        builds the demo's entity list from the firmware config
+scripts/gen_tz_table.py      generates the time zone table (components/tinkerring/tz_table.h)
 requirements.txt             pinned ESPHome version for CI
 .github/workflows/           CI build, and release -> GitHub Pages OTA manifests
 docs/data-sources.md         API terms: what is safe to ship
@@ -26,9 +30,9 @@ docs/data-sources.md         API terms: what is safe to ship
 | Grid flow | Export: green arc filling clockwise from 12. Import: red arc filling anticlockwise. A bright pulse runs in the flow direction, faster at higher power. Full ring = *Full ring = kW*. A soft white dot means the house is balanced. |
 | Solar | Amber arc for PV output. A white dot marks house load on the same scale, and it breathes when load is higher than solar. A small blue moon shows at night. |
 | Battery | Arc for state of charge (red < 20 %, amber < 50 %, green). A bright pixel climbs while charging and falls while discharging. |
-| Amber price | Arc for the current general price (full = *Full ring = cents per kWh*), coloured by Amber's descriptor. A negative price makes the whole ring breathe blue. A spike flashes red. A magenta blink at 6 o'clock means exporting costs money right now. |
-| Price forecast | One LED per half-hour (16 LEDs = the next 8 h), coloured by descriptor. The LED for now pulses at 12 o'clock. |
-| Weather | One LED per hour (16 LEDs = the next 16 h), coloured by temperature. Rainy hours (≥ 50 %) twinkle blue. |
+| Price now | Arc for the current import price (full = *Full ring = cents per kWh*), coloured by Amber's descriptor, or for time-based prices by band (cheapest green, dearest orange). A negative price makes the whole ring breathe blue. A spike flashes red. A magenta blink at 6 o'clock means exporting costs money right now. |
+| Price forecast | A 12-hour clock face: each position shows the price at that time (the 3 o'clock LED is 3:00), coloured by descriptor or band. The current time pulses white. The next 12 hours run clockwise from it; the LED just behind it stays dark. |
+| Weather | A 12-hour clock face like Price forecast: each position shows the temperature at that hour, blue (cold) through green to red (hot). Rainy hours (≥ 50 %) twinkle blue. The current hour pulses white. |
 | UV index | UV 0–12 fills the ring in WHO colours. It pulses at UV 3+ (time for sun protection). |
 | Timer | A depleting arc. It turns amber in the last minute and red in the last 10 s, then flashes. A running timer always takes over the ring. |
 | Clock | Amber hour, blue minute, purple sweeping second, and faint quarter marks. |
@@ -60,6 +64,7 @@ Actions for automations: `notify`, `start_timer`, and for pushing data yourself,
 * To release: bump `firmware_version` in both board files, commit, then publish a GitHub release tagged `v<version>`. `release.yml` builds both chips, attaches the binaries, and publishes `firmware/<name>/manifest.json` to GitHub Pages.
 * Each unit's `update: http_request` entity checks its manifest at boot and then once a day. With *Install updates automatically* on (the default), it installs 10 minutes after a check finds a newer version. Older versions are never installed.
 * Units fetch the manifest and firmware from GitHub Pages (`tinkerandcodeau.github.io/tinkerring`), not from the release's download links: those redirect to very long URLs that overflow the device's buffer. The binaries are still attached to each release.
+* Each release also republishes the settings page demo at `tinkerandcodeau.github.io/tinkerring/demo/`, built from that release's `web/settings.js` and config, with sample values from `demo/sample.json`.
 * Repository setting needed once: Settings → Pages → Source = *GitHub Actions*.
 
 ## Building locally

@@ -27,11 +27,15 @@ namespace esphome::tinkerring {
 static const char *const TAG = "tinkerring";
 
 // Option strings must match the select options in common/tinkerring-core.yaml, in the order of enum Mode.
-static const char *const MODE_NAMES[] = {"Grid flow", "Solar",    "Battery",  "Amber price", "Price forecast",
+static const char *const MODE_NAMES[] = {"Grid flow", "Solar",    "Battery",  "Price now", "Price forecast",
                                          "Weather",   "UV index", "Timer",    "Clock"};
 static constexpr int MODE_COUNT = sizeof(MODE_NAMES) / sizeof(MODE_NAMES[0]);
 
 static constexpr uint32_t STALE_MS = 15 * 60 * 1000;
+// Weather and price forecast are drawn on a 12-hour clock face, so they need 12 h of data
+// (plus the part of the current hour/half-hour already gone).
+static constexpr int FORECAST_HOURS = 13;
+static constexpr int PRICE_SLOTS = 25;  // half-hours
 // Weather refreshes every 30-60 min, so it only counts as stale after missing a couple of refreshes.
 static constexpr uint32_t WEATHER_STALE_MS = 3 * 60 * 60 * 1000;
 static constexpr uint32_t FRONIUS_EVERY_MS = 5 * 1000;
@@ -181,6 +185,7 @@ void TinkerRing::loop() {
     this->status_published_ = status;
     this->location_status_->publish_state(status);
   }
+  this->publish_statuses_(now);
 
   // Re-assert the chosen timezone every minute (Home Assistant may push its own on connect).
   static uint32_t tz_last = 0;
@@ -346,6 +351,195 @@ void TinkerRing::push_weather(float temp_c, float uv) {
 }
 
 // ---------------------------------------------------------------------------
+// Status lines for the settings page: what each source is sending, or why it isn't
+// ---------------------------------------------------------------------------
+
+static std::string fmt_power(float w) {
+  char b[16];
+  float a = std::fabs(w);
+  if (a < 1000)
+    snprintf(b, sizeof(b), "%.0f W", a);
+  else
+    snprintf(b, sizeof(b), "%.1f kW", a / 1000.0f);
+  return b;
+}
+
+static const char *descriptor_word(uint8_t d) {
+  switch (d) {
+    case D_EXTREMELY_LOW:
+      return "extremely low";
+    case D_VERY_LOW:
+      return "very low";
+    case D_LOW:
+      return "low";
+    case D_NEUTRAL:
+      return "neutral";
+    case D_HIGH:
+      return "high";
+    case D_SPIKE:
+      return "spike";
+    default:
+      return "";
+  }
+}
+
+void TinkerRing::publish_statuses_(uint32_t now) {
+  static uint32_t last = 0;
+  if (now - last < 3000)
+    return;
+  last = now;
+  PowerData pw;
+  PriceData pr;
+  WeatherData wx;
+  Settings s;
+  std::string e_solar, e_price, e_wx;
+  time_t wx_at;
+  {
+    Lock l(this->lock_);
+    pw = this->power_;
+    pr = this->price_;
+    wx = this->weather_;
+    s = this->settings_;
+    e_solar = this->err_solar_;
+    e_price = this->err_price_;
+    e_wx = this->err_weather_;
+    wx_at = this->wx_fetched_;
+  }
+  bool ha_connected = false;
+#ifdef USE_API
+  ha_connected = api::global_api_server != nullptr && api::global_api_server->is_connected();
+#endif
+  bool pw_fresh = fresh(pw.at, now), pr_fresh = fresh(pr.at, now), wx_ok = fresh_wx(wx.at, now);
+
+  // ---- solar ----
+  std::string solar;
+  if (s.inverter == InverterSource::FRONIUS) {
+    if (s.inverter_host.empty())
+      solar = "Enter your inverter's IP address.";
+    else if (!pw_fresh && !e_solar.empty())
+      solar = "Can't read the inverter at " + s.inverter_host + " (" + e_solar +
+              "). Check the address, and that Solar API is turned on in the inverter's settings.";
+    else if (!pw_fresh)
+      solar = "Connecting to the inverter...";
+  } else if (s.inverter == InverterSource::HOME_ASSISTANT) {
+    if (!ha_connected)
+      solar = "Waiting for Home Assistant to connect. Add the ring in Home Assistant: Settings, Devices & services, ESPHome.";
+    else if (!pw_fresh)
+      solar = "Home Assistant is connected but hasn't sent any power readings yet. Check the sensor names, then restart the ring.";
+  }
+  if (solar.empty() && s.inverter != InverterSource::NONE && pw_fresh) {
+    std::string r;
+    auto add = [&r](const std::string &part) { r += (r.empty() ? "" : " · ") + part; };
+    if (!std::isnan(pw.grid_w))
+      add("Grid " + fmt_power(pw.grid_w) + (std::fabs(pw.grid_w) < 40 ? " (balanced)" : pw.grid_w > 0 ? " importing" : " exporting"));
+    if (!std::isnan(pw.solar_w))
+      add("Solar " + fmt_power(pw.solar_w));
+    if (!std::isnan(pw.load_w))
+      add("Home " + fmt_power(pw.load_w));
+    if (!std::isnan(pw.soc)) {
+      char b[48];
+      snprintf(b, sizeof(b), "Battery %.0f%%", pw.soc);
+      std::string bs = b;
+      if (!std::isnan(pw.battery_w) && std::fabs(pw.battery_w) > 50)
+        bs += (pw.battery_w < 0 ? ", charging " : ", discharging ") + fmt_power(pw.battery_w);
+      add(bs);
+    }
+    solar = "Reading now: " + (r.empty() ? std::string("nothing yet") : r) + ".";
+    if (std::isnan(pw.grid_w))
+      solar += s.inverter == InverterSource::FRONIUS
+                   ? " No grid reading: grid flow and home use need a Fronius Smart Meter."
+                   : " No grid reading: Grid flow needs a grid power sensor.";
+  }
+
+  // ---- price ----
+  std::string price;
+  if (s.price == PriceSource::TIME_BASED) {
+    if (!this->tou_ok_)
+      price = "Enter your bands and press Save prices.";
+    else if (!pr_fresh)
+      price = "Waiting for the clock to be set from the internet...";
+  } else if (s.price == PriceSource::AMBER) {
+    if (s.amber_token.empty())
+      price = "Paste your Amber API token.";
+    else if (!pr_fresh && !e_price.empty())
+      price = "Can't get prices from Amber (" + e_price + "). Check the token.";
+    else if (!pr_fresh)
+      price = "Connecting to Amber...";
+  }
+  if (price.empty() && s.price != PriceSource::OFF && pr_fresh) {
+    char b[96];
+    snprintf(b, sizeof(b), "Now %.1fc to import, %.1fc for export", pr.general, -pr.feed_in);
+    price = b;
+    const char *d = descriptor_word(pr.descriptor);
+    if (s.price == PriceSource::TIME_BASED)
+      price += pr.descriptor == D_VERY_LOW ? " (cheapest band)" : pr.descriptor == D_HIGH ? " (dearest band)" : "";
+    else if (*d)
+      price += std::string(" (Amber says ") + d + ")";
+    price += ".";
+  }
+
+  // ---- weather ----
+  std::string weather;
+  if (s.weather == WeatherSource::OPEN_METEO) {
+    if (s.weather_key.empty() && !this->allow_free_weather_)
+      weather = "Paste your Open-Meteo API key.";
+    else if (!wx_ok && !e_wx.empty())
+      weather = "Can't get the forecast (" + e_wx + ").";
+    else if (!wx_ok)
+      weather = "Getting the forecast...";
+  } else if (s.weather == WeatherSource::HOME_ASSISTANT) {
+    if (!ha_connected)
+      weather = "Waiting for Home Assistant to connect. Add the ring in Home Assistant: Settings, Devices & services, ESPHome.";
+    else if (!wx_ok && !e_wx.empty())
+      weather = "Home Assistant didn't send the forecast (" + e_wx + "). Check the entity name, and that the ring may perform Home Assistant actions.";
+    else if (!wx_ok)
+      weather = "Asking Home Assistant for the forecast...";
+  }
+  if (weather.empty() && s.weather != WeatherSource::OFF && wx_ok) {
+    char b[120];
+    int rain_h = -1;
+    for (int i = 1; i < wx.n && i <= 12; i++)
+      if (wx.hourly_rain[i] >= 50) {
+        rain_h = i;
+        break;
+      }
+    std::string t = "";
+    if (wx_at > 0) {
+      ESPTime lt = ESPTime::from_epoch_local(wx_at);
+      char tb[16];
+      snprintf(tb, sizeof(tb), " at %02d:%02d", lt.hour, lt.minute);
+      t = tb;
+    }
+    snprintf(b, sizeof(b), "Forecast updated%s: %.1f°C now", t.c_str(), wx.temp_c);
+    weather = b;
+    if (!std::isnan(wx.uv)) {
+      snprintf(b, sizeof(b), ", UV %.1f", wx.uv);
+      weather += b;
+    } else {
+      weather += ", no UV from this source";
+    }
+    weather += rain_h > 0 ? ", rain likely in " + std::to_string(rain_h) + " h." : ", no rain in the next 12 h.";
+  }
+
+  // ---- which displays have data (for the settings page) ----
+  char data[160];
+  snprintf(data, sizeof(data),
+           "{\"grid\":%d,\"solar\":%d,\"home\":%d,\"battery\":%d,\"price\":%d,\"forecast\":%d,\"weather\":%d,\"uv\":%d}",
+           pw_fresh && !std::isnan(pw.grid_w), pw_fresh && !std::isnan(pw.solar_w), pw_fresh && !std::isnan(pw.load_w),
+           pw_fresh && !std::isnan(pw.soc), pr_fresh, pr_fresh && pr.forecast_n > 0, wx_ok && wx.n > 0,
+           wx_ok && !std::isnan(wx.uv));
+
+  auto pub = [](text_sensor::TextSensor *t, const std::string &v) {
+    if (t != nullptr && t->get_state() != v)
+      t->publish_state(v);
+  };
+  pub(this->solar_status_, solar);
+  pub(this->price_status_, price);
+  pub(this->weather_status_, weather);
+  pub(this->display_data_, data);
+}
+
+// ---------------------------------------------------------------------------
 // Home Assistant as a data source
 // ---------------------------------------------------------------------------
 
@@ -398,10 +592,10 @@ void TinkerRing::apply_ha_power_() {
   if (this->settings_.inverter != InverterSource::HOME_ASSISTANT)
     return;
   PowerData &p = this->power_;
-  p.grid_w = std::isnan(grid) ? 0.0f : grid;
-  p.solar_w = std::isnan(solar) ? 0.0f : std::max(solar, 0.0f);
-  p.load_w = std::isnan(load) ? 0.0f : std::max(load, 0.0f);
-  p.battery_w = std::isnan(batt) ? 0.0f : batt;
+  p.grid_w = grid;
+  p.solar_w = std::isnan(solar) ? NAN : std::max(solar, 0.0f);
+  p.load_w = std::isnan(load) ? NAN : std::max(load, 0.0f);
+  p.battery_w = batt;
   float soc = this->ha_val_[HA_SOC];
   p.soc = (soc >= 0 && soc <= 100) ? soc : NAN;
   if (!std::isnan(grid) || !std::isnan(solar))
@@ -427,6 +621,11 @@ bool TinkerRing::version_newer(const std::string &a, const std::string &b) {
   return false;
 }
 
+void TinkerRing::ha_forecast_error(const std::string &err) {
+  Lock l(this->lock_);
+  this->err_weather_ = err.empty() ? "Home Assistant refused" : err;
+}
+
 bool TinkerRing::ha_weather_wanted() {
   Lock l(this->lock_);
   return this->settings_.weather == WeatherSource::HOME_ASSISTANT;
@@ -442,7 +641,7 @@ void TinkerRing::ha_forecast(JsonObjectConst r) {
     return;
   }
   WeatherData w;
-  for (size_t i = 0; i < t.size() && i < size_t(this->n_); i++) {
+  for (size_t i = 0; i < t.size() && i < size_t(FORECAST_HOURS); i++) {
     w.hourly_temp[i] = t[i] | NAN;
     w.hourly_rain[i] = rain.isNull() ? 0 : uint8_t(std::clamp<int>(rain[i] | 0, 0, 100));
     w.n = i + 1;
@@ -450,6 +649,9 @@ void TinkerRing::ha_forecast(JsonObjectConst r) {
   w.temp_c = w.hourly_temp[0];
   w.uv = r["u"] | NAN;
   w.at = millis();
+  w.t0 = this->hour_start_();
+  this->wx_fetched_ = this->clock_->now().timestamp;
+  this->err_weather_.clear();
   ESP_LOGI(TAG, "Home Assistant forecast: %u hours, now %.1f°C, UV %.1f", w.n, w.temp_c, w.uv);
   Lock l(this->lock_);
   if (this->settings_.weather != WeatherSource::HOME_ASSISTANT)
@@ -556,7 +758,7 @@ void TinkerRing::update_tou_() {
     p.descriptor = band_descriptor(tab, b.import_c);
   }
   // One slot per half hour, now first, like Amber's forecast.
-  int n = std::min(this->n_, MAX_LEDS);
+  int n = PRICE_SLOTS;
   for (int i = 0; i < n; i++) {
     ESPTime lt = ESPTime::from_epoch_local(t.timestamp + time_t(i) * 1800);
     const TouTable &tab = table_for(lt);
@@ -618,11 +820,18 @@ void TinkerRing::task_loop_() {
     }
 
     if (s.inverter == InverterSource::FRONIUS && !s.inverter_host.empty() && int32_t(now - next_inv) >= 0) {
-      next_inv = now + (this->fetch_fronius_(s) ? FRONIUS_EVERY_MS : RETRY_MS);
+      bool ok = this->fetch_fronius_(s);
+      next_inv = now + (ok ? FRONIUS_EVERY_MS : RETRY_MS);
+      Lock l(this->lock_);
+      this->err_solar_ = ok ? "" : (this->last_http_err_.empty() ? std::string("unexpected answer") : this->last_http_err_);
     }
 
     if (s.price == PriceSource::AMBER && !s.amber_token.empty() && int32_t(now - next_amber) >= 0) {
       bool ok = this->fetch_amber_sites_(s) && this->fetch_amber_prices_(s);
+      {
+        Lock l(this->lock_);
+        this->err_price_ = ok ? "" : (this->last_http_err_.empty() ? std::string("unexpected answer") : this->last_http_err_);
+      }
       next_amber = millis() + (ok ? AMBER_EVERY_MS : RETRY_MS);
     }
 
@@ -658,7 +867,12 @@ void TinkerRing::task_loop_() {
         next_wx = millis();
     }
     if (s.weather == WeatherSource::OPEN_METEO && weather_allowed && int32_t(now - next_wx) >= 0) {
-      bool ok = this->resolve_location_(s) && this->fetch_weather_(s);
+      bool located = this->resolve_location_(s);
+      bool ok = located && this->fetch_weather_(s);
+      {
+        Lock l(this->lock_);
+        this->err_weather_ = ok ? "" : !located ? "set your location" : (this->last_http_err_.empty() ? std::string("unexpected answer") : this->last_http_err_);
+      }
       next_wx = millis() + (ok ? WEATHER_EVERY_MS : 5 * 60 * 1000);
     }
   }
@@ -670,10 +884,14 @@ bool TinkerRing::http_get_(const std::string &url, const std::vector<http_reques
   auto c = this->http_->get(url, headers);
   if (c == nullptr) {
     ESP_LOGW(TAG, "GET failed: %s", url.c_str());
+    this->last_http_err_ = "no answer";
     return false;
   }
+  this->last_http_err_.clear();
   if (c->status_code != 200) {
     ESP_LOGW(TAG, "GET %s -> HTTP %d", url.c_str(), c->status_code);
+    this->last_http_err_ = c->status_code == 401 || c->status_code == 403 ? "key or token was rejected"
+                                                                          : "HTTP " + std::to_string(c->status_code);
     c->end();
     return false;
   }
@@ -724,10 +942,13 @@ bool TinkerRing::fetch_fronius_(const Settings &s) {
       soc = inv.value()["SOC"].as<float>();
   }
   Lock l(this->lock_);
-  this->power_.grid_w = site["P_Grid"] | 0.0f;             // + import
-  this->power_.solar_w = std::max(site["P_PV"] | 0.0f, 0.0f);  // null at night
-  this->power_.load_w = std::fabs(site["P_Load"] | 0.0f);   // reported negative
-  this->power_.battery_w = site["P_Akku"] | 0.0f;          // + discharge
+  // Fronius sends null for what it can't measure: grid and load need a Fronius Smart Meter,
+  // P_Akku needs a battery. Those stay NAN ("no data"); PV is also null at night, which means 0.
+  this->power_.grid_w = site["P_Grid"] | NAN;                   // + import
+  this->power_.solar_w = std::max(site["P_PV"] | 0.0f, 0.0f);
+  float load = site["P_Load"] | NAN;                            // reported negative
+  this->power_.load_w = std::isnan(load) ? NAN : std::fabs(load);
+  this->power_.battery_w = site["P_Akku"] | NAN;                // + discharge
   this->power_.soc = soc;
   this->power_.at = millis();
   return true;
@@ -797,9 +1018,9 @@ bool TinkerRing::fetch_amber_prices_(const Settings &s) {
   std::vector<http_request::Header> h = {{"Authorization", "Bearer " + s.amber_token},
                                          {"Accept", "application/json"}};
   std::string body;
-  // Current interval plus the next (LEDs - 1) half-hours: one LED per half-hour.
+  // Current interval plus the next 12 hours of half-hours, for the clock-face forecast.
   std::string url = "https://api.amber.com.au/v1/sites/" + site + "/prices/current?next=" +
-                    std::to_string(this->n_ - 1) + "&previous=0&resolution=30";
+                    std::to_string(PRICE_SLOTS - 1) + "&previous=0&resolution=30";
   if (!this->http_get_(url, h, body, 64 * 1024))
     return false;
 
@@ -832,7 +1053,7 @@ bool TinkerRing::fetch_amber_prices_(const Settings &s) {
         p.spike = strcmp(iv["spikeStatus"] | "none", "spike") == 0;
         p.renewables = iv["renewables"] | NAN;
       }
-      if (p.forecast_n < this->n_) {
+      if (p.forecast_n < PRICE_SLOTS) {
         p.forecast[p.forecast_n] = kwh;
         p.forecast_desc[p.forecast_n] = parse_descriptor_(iv["descriptor"] | "");
         p.forecast_n++;
@@ -999,7 +1220,7 @@ bool TinkerRing::fetch_weather_(const Settings &s) {
   snprintf(q, sizeof(q),
            "/v1/forecast?latitude=%.3f&longitude=%.3f&current=temperature_2m,uv_index"
            "&hourly=temperature_2m,precipitation_probability&forecast_hours=%d&timezone=auto",
-           la, lo, this->n_);
+           la, lo, FORECAST_HOURS);
   std::string url = s.weather_key.empty() ? std::string("https://api.open-meteo.com") + q
                                           : std::string("https://customer-api.open-meteo.com") + q +
                                                 "&apikey=" + s.weather_key;
@@ -1014,7 +1235,7 @@ bool TinkerRing::fetch_weather_(const Settings &s) {
   w.uv = doc["current"]["uv_index"] | NAN;
   JsonArray t = doc["hourly"]["temperature_2m"];
   JsonArray r = doc["hourly"]["precipitation_probability"];
-  for (size_t i = 0; i < t.size() && i < size_t(this->n_); i++) {
+  for (size_t i = 0; i < t.size() && i < size_t(FORECAST_HOURS); i++) {
     w.hourly_temp[i] = t[i] | NAN;
     w.hourly_rain[i] = r[i] | 0;
     w.n = i + 1;
@@ -1022,6 +1243,8 @@ bool TinkerRing::fetch_weather_(const Settings &s) {
   if (std::isnan(w.temp_c))
     return false;
   w.at = millis();
+  w.t0 = this->hour_start_();  // Open-Meteo's hourly list starts at the current local hour
+  this->wx_fetched_ = this->clock_->now().timestamp;
   ESP_LOGI(TAG, "Open-Meteo forecast: %u hours, now %.1f°C, UV %.1f", w.n, w.temp_c, w.uv);
   Lock l(this->lock_);
   this->weather_ = w;
@@ -1041,10 +1264,12 @@ Color TinkerRing::descriptor_color_(uint8_t d) {
       return Color(0, 230, 90);
     case D_LOW:
       return Color(130, 230, 0);
+    // The strip applies gamma 2.8, which shrinks small green values: these show as yellow and
+    // a clear orange. Red is kept for real price spikes.
     case D_NEUTRAL:
-      return Color(255, 190, 0);
+      return Color(255, 215, 0);
     case D_HIGH:
-      return Color(255, 80, 0);
+      return Color(255, 150, 0);
     case D_SPIKE:
       return Color(255, 0, 0);
     default:
@@ -1141,6 +1366,8 @@ void TinkerRing::draw_grid_(uint32_t now, const PowerData &p) {
   float full = std::max(this->full_scale_->state, 0.5f) * 1000.0f;
   float w = p.grid_w;
   this->clear_();
+  if (std::isnan(w))
+    return;
   if (std::fabs(w) < 40.0f) {
     // Balanced / self-consuming: one soft white pixel at the top.
     this->put_(0, scale(Color(255, 255, 255), 0.15f + 0.35f * breathe(now, 4000)));
@@ -1175,6 +1402,8 @@ void TinkerRing::draw_grid_(uint32_t now, const PowerData &p) {
 void TinkerRing::draw_solar_(uint32_t now, const PowerData &p) {
   float full = std::max(this->full_scale_->state, 0.5f) * 1000.0f;
   this->clear_();
+  if (std::isnan(p.solar_w))
+    return;
   if (p.solar_w < 15.0f) {
     // Night: a small moon at the top.
     this->put_(0, Color(20, 30, 90));
@@ -1182,6 +1411,8 @@ void TinkerRing::draw_solar_(uint32_t now, const PowerData &p) {
   }
   this->fill_fraction_(p.solar_w / full, Color(255, 150, 0), Color::BLACK);
   // House load marker: white dot where consumption sits on the same scale.
+  if (std::isnan(p.load_w))
+    return;
   int load_led = std::clamp(int(p.load_w / full * this->n_), 0, this->n_ - 1);
   float b = p.load_w > p.solar_w ? 0.4f + 0.6f * breathe(now, 1200) : 1.0f;  // breathing = load beats solar
   this->put_(load_led, scale(Color(255, 255, 255), b));
@@ -1225,14 +1456,56 @@ void TinkerRing::draw_price_(uint32_t now, const PriceData &p) {
     this->put_(this->n_ / 2, Color(255, 0, 180));
 }
 
+// Forecast modes use the ring as a 12-hour clock face: the LED at 3 o'clock shows 3:00. "Now" is
+// where the hour hand would be and pulses white; clockwise from it run the next 12 hours, and the
+// LED just behind it stays dark to mark where the forecast ends. Returns false if the time is unknown.
+time_t TinkerRing::hour_start_() {
+  ESPTime t = this->clock_->now();
+  return t.is_valid() ? t.timestamp - t.minute * 60 - t.second : 0;
+}
+
+bool TinkerRing::clock_face_(ClockFace &f) {
+  ESPTime t = this->clock_->now();
+  if (!t.is_valid())
+    return false;
+  f.led_min = 720.0f / this->n_;
+  f.face_min = (t.hour % 12) * 60 + t.minute + t.second / 60.0f;
+  f.minute = t.minute;
+  f.epoch = t.timestamp;
+  f.now_led = int(lroundf(f.face_min / f.led_min)) % this->n_;
+  return true;
+}
+
+// Minutes from now until LED i's time on the face (0 for the now LED, <0 for the end-marker gap).
+float TinkerRing::face_ahead_(const ClockFace &f, int i) {
+  int k = ((i - f.now_led) % this->n_ + this->n_) % this->n_;
+  if (k == 0)
+    return 0;
+  if (k == this->n_ - 1)
+    return -1;
+  return fmodf(i * f.led_min - f.face_min + 1440.0f, 720.0f);
+}
+
+static Color now_pulse(Color data, uint32_t now) {
+  return blend(data, Color(255, 255, 255), 0.7f * breathe(now, 1600));
+}
+
 void TinkerRing::draw_forecast_(uint32_t now, const PriceData &p) {
   this->clear_();
-  for (int i = 0; i < p.forecast_n; i++) {
-    Color c = p.forecast_desc[i] != D_UNKNOWN ? descriptor_color_(p.forecast_desc[i])
-                                              : (p.forecast[i] <= 0 ? Color(0, 120, 255) : Color(120, 120, 120));
-    if (p.forecast[i] <= 0)
-      c = Color(0, 120, 255);
-    this->put_(i, scale(c, i == 0 ? 0.6f + 0.4f * breathe(now, 1500) : 0.45f));
+  ClockFace f;
+  if (!this->clock_face_(f) || p.forecast_n == 0)
+    return;
+  for (int i = 0; i < this->n_; i++) {
+    float ahead = this->face_ahead_(f, i);
+    if (ahead < 0)
+      continue;
+    int slot = int(((f.minute % 30) + ahead) / 30.0f);  // 0 = the current half-hour
+    if (slot >= p.forecast_n)
+      continue;
+    Color c = p.forecast[slot] <= 0                    ? Color(0, 120, 255)
+              : p.forecast_desc[slot] != D_UNKNOWN ? descriptor_color_(p.forecast_desc[slot])
+                                                   : Color(120, 120, 120);
+    this->put_(i, ahead == 0 ? now_pulse(c, now) : scale(c, 0.45f));
   }
 }
 
@@ -1243,10 +1516,25 @@ void TinkerRing::draw_weather_(uint32_t now, const WeatherData &w) {
     this->fill_fraction_(std::clamp(w.temp_c / 40.0f, 0.04f, 1.0f), temp_color_(w.temp_c), Color::BLACK);
     return;
   }
-  // One LED per hour for the next 24 hours; 12 o'clock = now.
-  for (int i = 0; i < w.n; i++) {
-    Color c = scale(temp_color_(w.hourly_temp[i]), i == 0 ? 0.9f : 0.4f);
-    if (w.hourly_rain[i] >= 50) {
+  // 12-hour clock face (see clock_face_): each LED shows the hour it falls in.
+  ClockFace f;
+  if (!this->clock_face_(f))
+    return;
+  for (int i = 0; i < this->n_; i++) {
+    float ahead = this->face_ahead_(f, i);
+    if (ahead < 0)
+      continue;
+    int h = w.t0 != 0 ? int(floorf((float(f.epoch - w.t0) + ahead * 60.0f) / 3600.0f))
+                      : int((f.minute + ahead) / 60.0f);  // 0 = the forecast's first hour
+    if (h < 0 || h >= w.n)
+      continue;
+    Color c = temp_color_(w.hourly_temp[h]);
+    if (ahead == 0) {
+      this->put_(i, now_pulse(c, now));
+      continue;
+    }
+    c = scale(c, 0.4f);
+    if (w.hourly_rain[h] >= 50) {
       float tw = breathe(now + i * 137, 1800);  // staggered so rain "twinkles"
       c = blend(c, Color(80, 120, 255), 0.6f * tw);
     }
@@ -1392,11 +1680,11 @@ void TinkerRing::render(light::AddressableLight &it) {
       switch (m) {
         case Mode::GRID:
           this->draw_grid_(now, pw);
-          ok = fresh(pw.at, now);
+          ok = fresh(pw.at, now) && !std::isnan(pw.grid_w);
           break;
         case Mode::SOLAR:
           this->draw_solar_(now, pw);
-          ok = fresh(pw.at, now);
+          ok = fresh(pw.at, now) && !std::isnan(pw.solar_w);
           break;
         case Mode::BATTERY:
           this->draw_battery_(now, pw);

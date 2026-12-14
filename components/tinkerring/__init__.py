@@ -34,6 +34,7 @@ CONF_PLACE_NAME = "place_name"
 CONF_PLACE_STATE = "place_state"
 CONF_PLACE_COUNTRY = "place_country"
 CONF_LOCATION_STATUS = "location_status"
+_STATUS_SENSORS = ["location_status", "solar_status", "price_status", "weather_status", "display_data"]
 CONF_LOCATION = "location"
 CONF_WEATHER_API_KEY = "weather_api_key"
 # number entities
@@ -71,7 +72,7 @@ CONFIG_SCHEMA = cv.Schema(
         **{cv.Optional(k): cv.use_id(text.Text) for k in _HA_TEXTS},
         **{cv.Required(k): cv.use_id(number.Number) for k in _NUMBERS},
         cv.Required(CONF_REVERSE): cv.use_id(switch.Switch),
-        cv.Optional(CONF_LOCATION_STATUS): cv.use_id(text_sensor.TextSensor),
+        **{cv.Optional(k): cv.use_id(text_sensor.TextSensor) for k in _STATUS_SENSORS},
         cv.Optional(CONF_GRID_EXPORT_POSITIVE): cv.use_id(switch.Switch),
         cv.Optional(CONF_BATTERY_CHARGE_POSITIVE): cv.use_id(switch.Switch),
         # Hobby builds may use Open-Meteo's free, non-commercial API with no key.
@@ -92,7 +93,7 @@ async def to_code(config):
     cg.add(var.set_http(await cg.get_variable(config[CONF_HTTP_REQUEST_ID])))
     cg.add(var.set_clock(await cg.get_variable(config[CONF_TIME_ID])))
 
-    for key in _SELECTS + _TEXTS + _NUMBERS + _HA_TEXTS + _SWITCHES + [CONF_LOCATION_STATUS]:
+    for key in _SELECTS + _TEXTS + _NUMBERS + _HA_TEXTS + _SWITCHES + _STATUS_SENSORS:
         if key not in config:
             continue
         ent = await cg.get_variable(config[key])

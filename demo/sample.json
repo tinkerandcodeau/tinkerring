@@ -1,0 +1,39 @@
+{
+  "title": "tinkerring-a1b2c3",
+  "states": {
+    "select/Mode": {"value": "Price forecast", "state": "Price forecast"},
+    "select/Electricity price source": {"value": "Time-based", "state": "Time-based"},
+    "text/Time-based bands": {"value": "0000,22,5;0700,30,5;1500,45,5;2100,25,5", "state": "0000,22,5;0700,30,5;1500,45,5;2100,25,5"},
+    "select/Solar data source": {"value": "Home Assistant", "state": "Home Assistant"},
+    "text/Home Assistant grid power sensor": {"value": "sensor.grid_power", "state": "sensor.grid_power"},
+    "text/Home Assistant solar power sensor": {"value": "sensor.pv_power", "state": "sensor.pv_power"},
+    "text/Home Assistant battery power sensor": {"value": "sensor.battery_power", "state": "sensor.battery_power"},
+    "text/Home Assistant battery level sensor": {"value": "sensor.battery_level", "state": "sensor.battery_level"},
+    "select/Weather data source": {"value": "Open-Meteo", "state": "Open-Meteo"},
+    "text/Suburb or town": {"value": "Richmond", "state": "Richmond"},
+    "text/State or region": {"value": "VIC", "state": "VIC"},
+    "text/Country": {"value": "AU", "state": "AU"},
+    "text_sensor/Location found": {"value": "Richmond, Victoria, Australia (-37.818, 145.001)", "state": "Richmond, Victoria, Australia (-37.818, 145.001)"},
+    "binary_sensor/Free weather": {"value": false, "state": "OFF"},
+    "number/Top LED": {"value": "8", "state": "8"},
+    "sensor/Wi-Fi signal": {"value": -58, "state": "-58 dBm"},
+    "text_sensor/ESPHome version": {"value": "2026.11.2", "state": "2026.11.2"}
+  },
+  "status": {
+    "select/Electricity price source": {
+      "Off": {"text_sensor/Price status": ""},
+      "Time-based": {"text_sensor/Price status": "Now 45.0c to import, 5.0c for export (dearest band)."},
+      "Amber": {"text_sensor/Price status": "Paste your Amber API token."}
+    },
+    "select/Solar data source": {
+      "None": {"text_sensor/Solar status": ""},
+      "Fronius (beta)": {"text_sensor/Solar status": "Enter your inverter's IP address."},
+      "Home Assistant": {"text_sensor/Solar status": "Reading now: Grid 2.4 kW exporting · Solar 4.1 kW · Home 1.3 kW · Battery 82%, charging 0.4 kW."}
+    },
+    "select/Weather data source": {
+      "Off": {"text_sensor/Weather status": ""},
+      "Open-Meteo": {"text_sensor/Weather status": "Forecast updated at 14:05: 24.3°C now, UV 7.2, rain likely in 5 h."},
+      "Home Assistant": {"text_sensor/Weather status": "Waiting for Home Assistant to connect. Add the ring in Home Assistant: Settings, Devices & services, ESPHome."}
+    }
+  }
+}

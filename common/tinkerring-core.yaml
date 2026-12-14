@@ -112,6 +112,7 @@ script:
                 on_success:
                   - lambda: id(tinker).ha_forecast(response);
                 on_error:
+                  - lambda: id(tinker).ha_forecast_error(error);
                   - logger.log:
                       level: WARN
                       format: "Home Assistant forecast failed: %s (is 'Allow the device to perform Home Assistant actions' on?)"
@@ -265,7 +266,7 @@ select:
       - "Grid flow"
       - "Solar"
       - "Battery"
-      - "Amber price"
+      - "Price now"
       - "Price forecast"
       - "Weather"
       - "UV index"
@@ -291,7 +292,7 @@ select:
     optimistic: true
     restore_value: true
     initial_option: "None"
-    options: ["None", "Fronius (local)", "Home Assistant"]
+    options: ["None", "Fronius (beta)", "Home Assistant"]
     entity_category: config
     web_server:
       sorting_group_id: grp_data
@@ -537,7 +538,7 @@ number:
     icon: mdi:format-rotate-90
     optimistic: true
     restore_value: true
-    initial_value: 0
+    initial_value: ${top_led}   # board file: which LED sits at 12 o'clock in the case
     min_value: 0
     max_value: 23
     step: 1
@@ -673,6 +674,27 @@ sensor:
     entity_category: diagnostic
 
 text_sensor:
+  # Written by the component: what each data source is sending, or why it isn't.
+  - platform: template
+    id: solar_status
+    name: "Solar status"
+    entity_category: diagnostic
+    disabled_by_default: true   # for the settings page; kept out of Home Assistant's history
+  - platform: template
+    id: price_status
+    name: "Price status"
+    entity_category: diagnostic
+    disabled_by_default: true   # for the settings page; kept out of Home Assistant's history
+  - platform: template
+    id: weather_status
+    name: "Weather status"
+    entity_category: diagnostic
+    disabled_by_default: true   # for the settings page; kept out of Home Assistant's history
+  - platform: template
+    id: display_data
+    name: "Display data"
+    entity_category: diagnostic
+    disabled_by_default: true   # for the settings page; kept out of Home Assistant's history
   - platform: template
     id: location_status
     name: "Location found"
@@ -703,6 +725,10 @@ tinkerring:
   place_state: place_state
   place_country: place_country
   location_status: location_status
+  solar_status: solar_status
+  price_status: price_status
+  weather_status: weather_status
+  display_data: display_data
   location: location
   weather_api_key: weather_key
   full_scale_kw: full_scale_kw

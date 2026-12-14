@@ -35,10 +35,11 @@ enum class Pattern : uint8_t { SOLID, PULSE, SPIN, FLASH };
 enum Descriptor : uint8_t { D_UNKNOWN, D_EXTREMELY_LOW, D_VERY_LOW, D_LOW, D_NEUTRAL, D_HIGH, D_SPIKE };
 
 struct PowerData {
-  float grid_w{0};     // + import, - export
-  float solar_w{0};    // PV production
-  float load_w{0};     // house consumption (positive)
-  float battery_w{0};  // + discharging, - charging
+  // NAN = this reading isn't available from the source (e.g. no smart meter, no battery).
+  float grid_w{NAN};     // + import, - export
+  float solar_w{NAN};    // PV production
+  float load_w{NAN};     // house consumption (positive)
+  float battery_w{NAN};  // + discharging, - charging
   float soc{NAN};      // 0..100, NAN when no battery
   uint32_t at{0};      // millis() of last update, 0 = never
 };
@@ -60,6 +61,7 @@ struct WeatherData {
   float uv{NAN};
   float hourly_temp[MAX_LEDS];
   uint8_t hourly_rain[MAX_LEDS];  // precipitation probability %
+  time_t t0{0};                   // when hourly[0] starts (0 = unknown: assume the current hour)
   uint8_t n{0};
   uint32_t at{0};
 };
@@ -101,6 +103,10 @@ class TinkerRing : public Component {
   void set_place_state(text::Text *t) { place_state_ = t; }
   void set_place_country(text::Text *t) { place_country_ = t; }
   void set_location_status(text_sensor::TextSensor *t) { location_status_ = t; }
+  void set_solar_status(text_sensor::TextSensor *t) { solar_status_ = t; }
+  void set_price_status(text_sensor::TextSensor *t) { price_status_ = t; }
+  void set_weather_status(text_sensor::TextSensor *t) { weather_status_ = t; }
+  void set_display_data(text_sensor::TextSensor *t) { display_data_ = t; }
   void set_location(text::Text *t) { location_ = t; }
   void set_weather_api_key(text::Text *t) { weather_key_ = t; }
   void set_full_scale_kw(number::Number *n) { full_scale_ = n; }
@@ -145,6 +151,7 @@ class TinkerRing : public Component {
   // the versions differ, which would offer an older release as an "update".
   static bool version_newer(const std::string &a, const std::string &b);
   void ha_forecast(JsonObjectConst r);
+  void ha_forecast_error(const std::string &err);
   void apply_timezone();
 
   // Read-only views for template sensors.
@@ -165,6 +172,7 @@ class TinkerRing : public Component {
   bool resolve_location_(const Settings &s);
   bool find_place_(const Settings &s, const std::string &key);
   void set_status_(const std::string &msg);
+  void publish_statuses_(uint32_t now);
   bool fetch_weather_(const Settings &s);
   Settings snapshot_settings_();
 
@@ -186,6 +194,14 @@ class TinkerRing : public Component {
   void draw_solar_(uint32_t now, const PowerData &p);
   void draw_battery_(uint32_t now, const PowerData &p);
   void draw_price_(uint32_t now, const PriceData &p);
+  struct ClockFace {
+    float led_min, face_min;  // minutes of clock face per LED; current time on the 12 h face
+    int minute, now_led;
+    time_t epoch;
+  };
+  bool clock_face_(ClockFace &f);
+  float face_ahead_(const ClockFace &f, int i);
+  time_t hour_start_();  // start of the current local hour, or 0 if the time is unknown
   void draw_forecast_(uint32_t now, const PriceData &p);
   void draw_weather_(uint32_t now, const WeatherData &w);
   void draw_uv_(uint32_t now, const WeatherData &w);
@@ -209,7 +225,8 @@ class TinkerRing : public Component {
   text::Text *tou_bands_{nullptr};
   text::Text *amber_token_{nullptr}, *inverter_host_{nullptr}, *location_{nullptr}, *weather_key_{nullptr};
   text::Text *place_name_{nullptr}, *place_state_{nullptr}, *place_country_{nullptr};
-  text_sensor::TextSensor *location_status_{nullptr};
+  text_sensor::TextSensor *location_status_{nullptr}, *solar_status_{nullptr}, *price_status_{nullptr},
+      *weather_status_{nullptr}, *display_data_{nullptr};
   number::Number *full_scale_{nullptr}, *price_scale_{nullptr}, *timer_min_{nullptr}, *offset_{nullptr};
   switch_::Switch *reverse_{nullptr};
   enum { HA_GRID, HA_SOLAR, HA_LOAD, HA_BATTERY, HA_SOC, HA_N };
@@ -243,6 +260,10 @@ class TinkerRing : public Component {
   uint32_t place_failed_key_{0};  // not found: don't search again until the fields change
   std::string forecast_tz_;       // time zone Open-Meteo gave for a manual "lat,lon"
   std::string status_, status_published_;
+  // Why the last fetch from each source failed ("" = it worked). Fetch task writes, under lock_.
+  std::string err_solar_, err_price_, err_weather_;
+  std::string last_http_err_;  // fetch task only
+  time_t wx_fetched_{0};        // when the forecast arrived (epoch)
   volatile bool force_refresh_{false};
 
   // frame buffer (main thread only)

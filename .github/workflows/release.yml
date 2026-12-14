@@ -98,10 +98,18 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: site/firmware
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
       - name: Assemble the site
         run: |
           cp static/index.html site/
           python3 scripts/merge_manifests.py site/firmware > site/firmware/manifest.json
+          # Settings page demo: the released settings.js, with every entity from the released config.
+          esphome -s component_source components config tinkerring-esp32c3.yaml > config.yaml
+          python3 scripts/build_demo.py config.yaml site/demo
           find site -type f | sort
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3

@@ -221,9 +221,9 @@ function bandEditor() {
       add);
   };
 
-  const draw = () => box.replaceChildren(
+  const draw = () => box.replaceChildren(...[
     tableEl(data.weekday, split ? "Weekdays (Mon–Fri)" : "Every day"),
-    split ? tableEl(data.weekend, "Weekends (Sat–Sun)") : null);
+    split ? tableEl(data.weekend, "Weekends (Sat–Sun)") : null].filter(Boolean));
 
   const splitBox = $("input", { type: "checkbox", checked: split,
     onchange: () => {
@@ -249,7 +249,8 @@ function bandEditor() {
   return [
     note("Enter the prices from your bill. Each band runs from its start time until the next band starts. ",
       "Import is what you pay per kWh, export is what you're paid for solar you send to the grid ",
-      "(use a negative number if exporting costs you). The ring colours the cheapest band green and the dearest red."),
+      "(use a negative number if exporting costs you). On the ring the cheapest band shows green, the dearest orange, ",
+      "and the ones in between yellow."),
     box,
     $("label", { class: "check" }, splitBox, " Different prices on weekends"),
     $("div", { class: "actions" }, save, status),
@@ -283,12 +284,76 @@ function countryPicker() {
   return row("Country", s);
 }
 
+// ---- status lines and the display guide ---------------------------------------------------------
+// The ring writes a plain-language status for each data source: what it is reading, or what's wrong.
+function statusLine(id) {
+  if (!ent(id)) return null;
+  const p = $("p", { class: "status-line" });
+  watch(id, (x) => {
+    const t = x.state || x.value || "";
+    p.textContent = t;
+    p.hidden = !t;
+    p.classList.toggle("ok", /^(Reading now|Now |Forecast updated)/.test(t));
+  });
+  return p;
+}
+
+// [mode option, key in "Display data", what it shows, what it needs]
+const DISPLAYS = [
+  ["Grid flow", "grid", "Green arc filling clockwise = sending solar to the grid. Red arc filling anticlockwise = " +
+    "buying from the grid. The longer the arc, the more power; a light runs along it in the direction of flow. " +
+    "One soft white light at 12 = balanced.", "grid power, from the Solar section"],
+  ["Solar", "solar", "Amber arc = what your panels make now. A white dot shows what your home uses on the same " +
+    "scale; it breathes when the home uses more than the panels make. A small blue light at 12 = night.",
+    "solar power, from the Solar section"],
+  ["Battery", "battery", "Arc = battery charge: red below 20 %, yellow to 50 %, green above. A bright light climbs " +
+    "while charging and falls while discharging.", "a battery level, from the Solar section"],
+  ["Price now", "price", "Arc = today's price per kWh (Full ring (price) fills it), green when cheap, orange when dear. " +
+    "The whole ring breathing blue = power is free or you're paid to use it. Flashing red = Amber price spike.",
+    "a price source, from the Electricity price section"],
+  ["Price forecast", "forecast", "The ring is a 12-hour clock face: the 3 o'clock position is the price at 3:00. " +
+    "Green = cheapest, yellow = in between, orange = dearest. The current time pulses white.",
+    "a price source, from the Electricity price section"],
+  ["Weather", "weather", "The ring is a 12-hour clock face: the 3 o'clock position is the temperature at 3:00, " +
+    "from blue (cold) through green (mild) to red (hot). Hours likely to rain twinkle blue. The current hour pulses white.",
+    "a weather source, from the Weather section"],
+  ["UV index", "uv", "A gauge read like a clock face: pointing at 3 = UV 3. Green is low; from yellow (UV 3) " +
+    "you need sun protection and the top light pulses; then orange, red and violet.",
+    "UV from Open-Meteo, or a Home Assistant weather integration that provides it"],
+  ["Timer", null, "A countdown arc that turns amber in the last minute and red in the last 10 seconds. " +
+    "Set the length and start it below.", null],
+  ["Clock", null, "Amber hour, blue minute, purple second, like a watch face.", null],
+];
+
+function displayGuide() {
+  const list = $("ul", { class: "displays" });
+  const draw = () => {
+    let have = {};
+    try { have = JSON.parse(val("text_sensor/Display data") || "{}"); } catch (_) { /* not yet */ }
+    const current = val("select/Mode");
+    list.replaceChildren(...DISPLAYS.map(([mode, key, what, needs]) => {
+      const ready = !key || have[key] === 1;
+      return $("li", { class: mode === current ? "current" : "" },
+        $("div", { class: "dhead" },
+          $("button", { type: "button", class: "link", title: "Show this on the ring",
+            onclick: () => post("select/Mode", "set", { option: mode }) }, mode),
+          $("span", { class: ready ? "badge ok" : "badge" }, ready ? (mode === current ? "Showing" : "Ready") : "No data yet")),
+        $("p", {}, what),
+        ready || !needs ? null : $("p", { class: "hint" }, `Needs ${needs}. Until then the ring dims and blinks red at 6 o'clock.`));
+    }));
+  };
+  watch("text_sensor/Display data", draw);
+  watch("select/Mode", draw);
+  return [note("What each display shows. Tap a name to show it on the ring."), list];
+}
+
 // ---- sections ---------------------------------------------------------------------------------
 const SECTIONS = [
   {
     title: "Display",
     build: () => [
-      control("select/Mode", { hint: "The button on the ring also steps through the displays." }),
+      control("select/Mode"),
+      ...displayGuide(),
       control("light/Ring"),
       control("number/Full ring = kW", { label: "Full ring (power)", hint: "Power that fills the whole ring in the grid, solar and battery displays." }),
       control("number/Full ring = cents per kWh", { label: "Full ring (price)", hint: "Price that fills the whole ring in the price display." }),
@@ -311,10 +376,7 @@ const SECTIONS = [
         if (v === "Time-based") return bandEditor();
         return note("Choose Time-based to enter your plan's prices, or Amber for live wholesale prices.");
       }),
-      dependsOn("select/Electricity price source", (v) => v === "Off" ? null : [
-        control("sensor/Import price", { label: "Import price now" }),
-        control("sensor/Export price", { label: "Export price now" }),
-      ]),
+      statusLine("text_sensor/Price status"),
     ],
   },
   {
@@ -322,14 +384,28 @@ const SECTIONS = [
     build: () => [
       control("select/Solar data source", { label: "Data source" }),
       dependsOn("select/Solar data source", (v) => {
-        if (v === "Fronius (local)") return [
-          note("The ring reads your Fronius inverter directly over your home network. Nothing leaves your network."),
-          control("text/Inverter IP address", { placeholder: "e.g. 192.168.1.50",
-            hint: "Find it in your router's device list or the Fronius Solar.web app. A fixed (reserved) address works best." }),
+        if (v === "Fronius (beta)") return [
+          note("The ring reads your Fronius inverter directly over your home network; nothing leaves your network. ",
+            "This is in beta: it follows Fronius's published Solar API but hasn't been tested on every model yet."),
+          $("ol", { class: "steps" },
+            $("li", {}, "Find the inverter's IP address in your router's list of devices (often named Fronius or ",
+              "Datamanager). Ask your router to always give it the same address (a DHCP reservation)."),
+            $("li", {}, "Turn on Solar API: open that address in a browser, go to Settings (on Gen24: ",
+              "Communication → Solar API) and tick \"Activate communication via Solar API\". Newer inverters have it on already."),
+            $("li", {}, "Enter the address below. The status line shows what the ring reads.")),
+          control("text/Inverter IP address", { placeholder: "e.g. 192.168.1.50" }),
+          note("Solar works with the inverter alone. Grid flow and home use need a Fronius Smart Meter at your switchboard. ",
+            "Battery needs a Fronius hybrid inverter (such as Gen24 Plus) with a battery."),
         ];
         if (v === "Home Assistant") return [
-          note("The ring follows your Home Assistant power sensors. Enter their entity IDs (Settings → Entities in ",
-            "Home Assistant, e.g. sensor.grid_power). Watts or kilowatts both work. Leave any you don't have empty."),
+          note("The ring follows power sensors you already have in Home Assistant, from any inverter, battery or energy monitor."),
+          $("ol", { class: "steps" },
+            $("li", {}, "Add the ring to Home Assistant: Settings → Devices & services. It usually appears under ",
+              "Discovered as TinkerRing; press Add."),
+            $("li", {}, "Find each sensor's entity ID: Settings → Devices & services → Entities, search for \"power\", ",
+              "open a sensor and copy its Entity ID (it looks like sensor.grid_power)."),
+            $("li", {}, "Paste them below. Watts or kilowatts both work; leave out any you don't have."),
+            $("li", {}, "Press Restart now. Home Assistant sends the readings after the ring reconnects.")),
           control("text/Home Assistant grid power sensor", { label: "Grid power", placeholder: "sensor.grid_power" }),
           control("switch/Grid sensor shows export as positive", { label: "Export is positive",
             hint: "Turn on if your grid sensor is positive while sending solar to the grid." }),
@@ -340,11 +416,14 @@ const SECTIONS = [
           control("switch/Battery sensor shows charging as positive", { label: "Charging is positive",
             hint: "Turn on if your battery sensor is positive while charging." }),
           control("text/Home Assistant battery level sensor", { label: "Battery level (%)", placeholder: "sensor.battery_level" }),
-          note("After changing a sensor name, restart the ring so Home Assistant starts sending it."),
           control("button/Restart", { text: "Restart now", label: "", confirm: "Restart the ring?" }),
+          note("What each sensor drives: grid power → Grid flow; solar power → Solar; home use → the white dot in Solar; ",
+            "battery level and power → Battery."),
         ];
-        return note("Choose a data source to see solar, grid flow and battery displays.");
+        return note("Choose where the ring gets solar, grid and battery readings. Without one, the Grid flow, ",
+          "Solar and Battery displays show no data.");
       }),
+      statusLine("text_sensor/Solar status"),
     ],
   },
   {
@@ -383,11 +462,14 @@ const SECTIONS = [
           note("The ring asks Home Assistant for the hourly forecast of a weather entity every 30 minutes. ",
             "Any weather integration works (Open-Meteo, BOM, Met.no …). UV shows if your integration provides it."),
           control("text/Home Assistant weather entity", { label: "Weather entity", placeholder: "weather.forecast_home" }),
-          note("In Home Assistant, open Settings → Devices & services → ESPHome → this ring → Configure, and turn on ",
+          note("Find the entity ID in Home Assistant under Settings → Devices & services → Entities: search for \"weather\" ",
+            "and copy the ID (it looks like weather.forecast_home)."),
+          note("Then open Settings → Devices & services → ESPHome → this ring → Configure, and turn on ",
             link(LINKS.haActions, "Allow the device to perform Home Assistant actions"), ". The ring needs it to ask for the forecast."),
         ];
         return note("Choose a data source to see the weather and UV displays.");
       }),
+      statusLine("text_sensor/Weather status"),
     ],
   },
 
@@ -424,7 +506,8 @@ const HIDDEN = new Set(["text/Time-based bands", "binary_sensor/Free weather", "
   "text/Country", "text/Home Assistant weather entity",
   "text/Home Assistant grid power sensor", "text/Home Assistant solar power sensor", "text/Home Assistant home power sensor",
   "text/Home Assistant battery power sensor", "text/Home Assistant battery level sensor",
-  "switch/Grid sensor shows export as positive", "switch/Battery sensor shows charging as positive"]);
+  "switch/Grid sensor shows export as positive", "switch/Battery sensor shows charging as positive",
+  "text_sensor/Display data", "sensor/Import price", "sensor/Export price"]);
 
 function render() {
   rendered = true;
@@ -504,7 +587,16 @@ a{color:var(--accent)}
 .bands th{text-align:left;font-weight:500;color:var(--muted);font-size:.85rem;padding:4px}
 .bands td{padding:3px 4px}
 .bands td input{width:100%}
-details{margin:8px 0}summary{cursor:pointer;color:var(--accent)}
+details{margin:8px 0}
+.status-line{margin:12px 0 4px;padding:10px 12px;border-radius:8px;background:#fdf1e6;border-left:4px solid var(--accent)}
+.status-line.ok{background:#eaf6ec;border-left-color:#2e9e4f}
+.steps{margin:8px 0 12px;padding-left:22px}.steps li{margin:4px 0}
+.displays{list-style:none;margin:8px 0;padding:0}
+.displays li{padding:10px 0;border-top:1px solid var(--line)}.displays li p{margin:4px 0}
+.displays li.current{background:#fff8f0}
+.dhead{display:flex;align-items:center;gap:10px}.dhead .link{font-weight:600;font-size:1em;padding:0}
+.badge{font-size:.8em;padding:1px 8px;border-radius:10px;background:var(--line);color:var(--muted)}
+.badge.ok{background:#d8f0dd;color:#1d6b35}summary{cursor:pointer;color:var(--accent)}
 .check{display:flex;gap:8px;align-items:center;margin:12px 0}
 .actions{display:flex;gap:12px;align-items:center;margin-top:8px}
 .status{color:var(--accent);font-weight:500}
