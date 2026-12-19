@@ -103,6 +103,21 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements.txt
+      # Pages only holds what this run uploads, so bring back the OTA files of
+      # recent releases too. A device that last checked before this release still
+      # has the older manifest and fetches that version's file; without this it
+      # would get a 404 until its next daily check.
+      - name: Keep recent versions' OTA files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP: "5"
+        run: |
+          for tag in $(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit "$KEEP" --json tagName --jq '.[].tagName'); do
+            for board in $(ls site/firmware); do
+              gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$board-*.ota.bin" \
+                --dir "site/firmware/$board" --skip-existing || echo "no $board files in $tag"
+            done
+          done
       - name: Assemble the site
         run: |
           cp static/index.html site/
